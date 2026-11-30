@@ -1,0 +1,31 @@
+{
+  "superagent-recall-audit": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./skills/superagent-harness/scripts/pretool_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "superagent-mandate-gate": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./skills/superagent-harness/scripts/pretool_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
