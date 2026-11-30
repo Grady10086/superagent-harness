@@ -4,21 +4,21 @@ An Antigravity plugin implementing **DeepSeek Harness (`dsh`) / Super-Agent** de
 
 ## Architecture Overview
 
-1. **Router-Worker Separation (`harness_wf.py`)**
-   - A lightweight **Router** (`flash`) parses the research goal, filters noise, and emits a dependency-aware DAG of bounded **Tickets**.
-   - Parallel isolated **Workers** (`parallel` / `workspace="branch"` when editing code) execute single-responsibility tasks without polluting the coordinator's context.
-2. **Ticket & Mandate Admission (`state_store.py`)**
-   - Every Ticket carries an immutable **Mandate** (`scope`, `non_goals`, `read_only`, `acceptance_criteria`, `max_repair_rounds`).
-   - Supports three admission levels modeled on `dsh-superagent`: `off` (plan only), `observe` (read-only execution), and `auto` (full execution + bounded auto-repair).
-3. **Inline / Spill Context & Chain of Recall (`state_store.py`)**
-   - Full worker outputs and raw logs are spilled to `.superagent/runs/<run_id>/spill/<ticket_id>_v<attempt>.md`.
-   - Only compact Inline Briefs (`inline/<ticket_id>.json`) and explicit `recall_id` pointers flow between stages.
-   - `ledger.jsonl` records every causal link (`RUN_INITIALIZED -> TICKET_CREATED -> WORKER_SPILLED -> WATCHDOG_VERDICT -> REPORT_SYNTHESIZED`) for on-demand Chain-of-Recall traversal.
-4. **Watchdog & Verifier Loop (`harness_wf.py`)**
-   - An independent persistent **Watchdog/Verifier** audits outputs against each Ticket's Mandate and triggers targeted repair rounds on drift or missing evidence.
-5. **Lifecycle Hooks (`hooks.json`)**
-   - `superagent-recall-audit` (`PostToolUse`): automatically records tool executions to `ledger.jsonl` when an active `.superagent/active_session.json` exists in `cwd`.
-   - `superagent-mandate-gate` (`PreToolUse`, disabled by default): optional strict `run_command` gate enforcing active Mandate constraints.
+1. **Deterministic Fast Path & Admission (`fast_watch.py`, `state_store.py`)**
+   - `fast_watch.py` performs zero-token pre-checks on training logs (`NaN`, `CUDA OOM`, stalled runs), eval metric regressions, or git commits before waking any LLM.
+   - `admission_check()` enforces `off` / `observe` / `auto` policies and filters prompt-injection or destructive shell patterns before Router invocation.
+2. **Router-Worker Separation (`harness_wf.py`)**
+   - A lightweight **Router** (`flash`, with 1-retry DAG/schema self-healing) emits a dependency-aware DAG of bounded **Tickets**.
+   - Fault-tolerant parallel **Workers** execute wave by wave without single-ticket exceptions cancelling siblings.
+3. **Ticket & Mandate Discipline (`state_store.py`, `hooks.json`)**
+   - Every Ticket carries an immutable **Mandate** (`scope`, `non_goals`, `read_only`, `acceptance_criteria`, `max_repair_rounds`) hashed with SHA-256.
+   - `harness_wf.py` manages `<cwd>/.superagent/active_session.json` so `PostToolUse` (`superagent-recall-audit`) and optional `PreToolUse` (`superagent-mandate-gate` for `run_command|write_file|edit_file`) bind directly to the run.
+4. **Inline / Spill + Metric Grounding + Recursive Chain of Recall**
+   - Full worker outputs spill to `spill/<ticket_id>_v<attempt>.md` alongside versioned `inline/<ticket_id>_v<attempt>.json` briefs.
+   - `check_metric_grounding()` flags quantitative `metrics` lacking verifiable values/sources.
+   - `chain_of_recall()` runs bidirectional graph traversal across file-locked `ledger.jsonl` events and `depends_on` edges for any `ticket_id`, `recall_id`, or `event_id`.
+5. **Multi-Round Watchdog & Verifier Loop (`harness_wf.py`)**
+   - An independent persistent **Watchdog/Verifier** audits Inline Briefs and Spill files against Mandates and drives bounded `while` repair rounds in `auto` mode.
 
 ## Installation
 
@@ -36,7 +36,7 @@ git clone https://github.com/Grady10086/superagent-harness.git .agents/plugins/s
 
 ## Verification
 
-Run the unit tests (Python 3.8+, stdlib only):
+Run unit tests (Python 3.8+, stdlib only):
 
 ```bash
 python3 skills/superagent-harness/scripts/test_harness.py -v

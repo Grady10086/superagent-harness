@@ -25,7 +25,7 @@
 }
 ```
 
-## 2. Inline Brief (`inline/<ticket_id>.json`)
+## 2. Versioned Inline Brief (`inline/<ticket_id>_v<attempt>.json` & `inline/<ticket_id>.json`)
 
 ```json
 {
@@ -36,23 +36,36 @@
   "confidence": 0.9,
   "summary": "Concise <=1000 char summary",
   "key_findings": ["..."],
+  "metrics": [
+    {
+      "dataset": "ScanNet",
+      "metric_name": "ATE",
+      "value": "0.012m",
+      "baseline": "0.025m",
+      "source_ref": "eval.log:L12"
+    }
+  ],
+  "metric_grounding_warnings": [],
   "verification_evidence": ["file.py:L10-L42 verified OpenCV +Z forward"],
   "artifacts_created": [],
   "blockers": [],
   "spill_path": "/abs/path/spill/T-01_v1.md",
   "spill_bytes": 4820,
-  "mandate_hash": "<sha256>"
+  "mandate_hash": "<sha256>",
+  "event_id": "EVT-1234abcd"
 }
 ```
 
 ## 3. Active Hook Session (`<cwd>/.superagent/active_session.json`)
 
-Used by `hooks.json` (`superagent-recall-audit` and optional `superagent-mandate-gate`):
+Automatically managed during `harness_wf.py` runs for `hooks.json` (`superagent-recall-audit` and optional `superagent-mandate-gate`):
 
 ```json
 {
-  "run_dir": "/abs/path/.superagent/runs/20261127-...",
+  "run_id": "20261130-...",
+  "run_dir": "/abs/path/.superagent/runs/20261130-...",
   "read_only": true,
+  "allowed_write_prefixes": ["/abs/path/.superagent/runs/20261130-..."],
   "forbidden_patterns": ["git\\s+push", "rm\\s+-rf"]
 }
 ```

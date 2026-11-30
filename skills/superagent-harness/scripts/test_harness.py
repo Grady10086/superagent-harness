@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for state_store.py and pretool_gate.py."""
+"""Unit tests for state_store.py, pretool_gate.py, and fast_watch.py."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import fast_watch  # noqa: E402
 import state_store  # noqa: E402
 
 
@@ -30,7 +31,7 @@ class StateStoreTests(unittest.TestCase):
         self.assertTrue(ok["allowed"])
         self.assertEqual(ok["domain"], "spatial_intelligence")
 
-    def test_dag_waves_and_observe_mandate_clamping(self) -> None:
+    def test_dag_waves_safe_coercion_and_observe_clamping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta = state_store.init_run(tmp, "Evaluate MLLM hallucination", "mllm", "observe")
             run_dir = Path(meta["run_dir"])
@@ -53,16 +54,18 @@ class StateStoreTests(unittest.TestCase):
                     "depends_on": [],
                     "worker_model": "flash",
                     "use_isolated_workspace": True,
-                    "mandate": {"read_only": False, "max_repair_rounds": 2},
+                    "mandate": {"read_only": False, "max_repair_rounds": None},
                 },
             ]
-            waves = state_store.validate_and_partition_tickets(run_dir, tickets, admission_mode="observe")
+            waves = state_store.validate_and_partition_tickets(
+                run_dir, tickets, admission_mode="observe", parent_event_id=meta["init_event_id"]
+            )
             self.assertEqual(len(waves), 2)
             self.assertEqual([t["ticket_id"] for t in waves[0]], ["T-01"])
             self.assertEqual([t["ticket_id"] for t in waves[1]], ["T-02"])
-            # Observe mode forces read_only=True and clamps max_repair_rounds <= 3
             self.assertTrue(waves[0][0]["mandate"]["read_only"])
             self.assertFalse(waves[0][0]["use_isolated_workspace"])
+            self.assertEqual(waves[0][0]["mandate"]["max_repair_rounds"], 1)
             self.assertEqual(waves[1][0]["mandate"]["max_repair_rounds"], 3)
 
     def test_cycle_detection(self) -> None:
@@ -75,79 +78,202 @@ class StateStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 state_store.validate_and_partition_tickets(meta["run_dir"], tickets, admission_mode="auto")
 
-    def test_spill_and_chain_of_recall(self) -> None:
+    def test_metric_grounding_and_recursive_chain_of_recall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            meta = state_store.init_run(tmp, "Spill test", "physical_ai", "observe")
+            meta = state_store.init_run(tmp, "Spill & Recall test", "spatial_intelligence", "auto")
             run_dir = Path(meta["run_dir"])
             waves = state_store.validate_and_partition_tickets(
                 run_dir,
-                [{"ticket_id": "T-01", "title": "Check sim-to-real", "depends_on": [], "mandate": {}}],
-                admission_mode="observe",
+                [
+                    {"ticket_id": "T-01", "title": "Eval 3DGS ATE", "depends_on": [], "mandate": {}},
+                    {"ticket_id": "T-02", "title": "Synthesize", "depends_on": ["T-01"], "mandate": {}},
+                ],
+                admission_mode="auto",
+                parent_event_id=meta["init_event_id"],
             )
-            ticket = waves[0][0]
-            brief = state_store.spill_worker_result(
+            t1 = waves[0][0]
+            t2 = waves[1][0]
+
+            b1_v1 = state_store.spill_worker_result(
                 run_dir,
-                ticket,
+                t1,
                 {
                     "status": "completed",
-                    "summary": "Verified joint velocity units.",
-                    "key_findings": ["Rad/s used consistently"],
-                    "verification_evidence": ["sim_env.py:L44"],
-                    "detailed_body": "Full analysis " * 100,
-                    "confidence": 0.92,
+                    "summary": "Measured ATE.",
+                    "key_findings": ["ATE=0.012m"],
+                    "metrics": [
+                        {"dataset": "ScanNet", "metric_name": "ATE", "value": "0.012m", "baseline": "0.025m", "source_ref": "eval.log:L12"},
+                        {"dataset": "ScanNet", "metric_name": "PSNR", "value": "31.4dB", "baseline": "29.0dB", "source_ref": ""},
+                    ],
+                    "verification_evidence": ["eval.log:L12 ATE=0.012m"],
+                    "detailed_body": "Full trace for 0.012m.",
+                    "confidence": None,
                 },
                 attempt=1,
             )
-            self.assertEqual(brief["recall_id"], "REC-T-01-v1")
-            self.assertTrue(Path(brief["spill_path"]).exists())
+            self.assertEqual(b1_v1["recall_id"], "REC-T-01-v1")
+            self.assertEqual(b1_v1["confidence"], 0.0)
+            # PSNR=31.4dB was not grounded in evidence/body and lacks source_ref
+            self.assertEqual(len(b1_v1["metric_grounding_warnings"]), 2)
 
-            recalled = state_store.chain_of_recall(run_dir, "T-01")
-            self.assertIsNotNone(recalled["ticket"])
-            self.assertIsNotNone(recalled["inline"])
-            self.assertEqual(len(recalled["spill_files"]), 1)
-            self.assertGreaterEqual(len(recalled["events"]), 2)
+            b1_v2 = state_store.spill_worker_result(
+                run_dir,
+                t1,
+                {
+                    "status": "completed",
+                    "summary": "Measured ATE and PSNR.",
+                    "metrics": [
+                        {"dataset": "ScanNet", "metric_name": "PSNR", "value": "31.4dB", "baseline": "29.0dB", "source_ref": "eval.log:L20"},
+                    ],
+                    "verification_evidence": ["eval.log:L20 PSNR=31.4dB"],
+                    "detailed_body": "Verified 31.4dB.",
+                    "confidence": 0.95,
+                },
+                attempt=2,
+            )
+            self.assertEqual(b1_v2["metric_grounding_warnings"], [])
+            # Versioned inline files should both exist
+            self.assertTrue((run_dir / "inline" / "T-01_v1.json").exists())
+            self.assertTrue((run_dir / "inline" / "T-01_v2.json").exists())
 
-    def test_pretool_gate_hook(self) -> None:
+            b2 = state_store.spill_worker_result(
+                run_dir,
+                t2,
+                {"status": "completed", "summary": "Downstream summary", "detailed_body": "Uses T-01."},
+                attempt=1,
+                parent_recall_ids=[b1_v2["recall_id"]],
+            )
+
+            # Querying by recall_id REC-T-01-v2 should traverse upstream & downstream T-01 <-> T-02
+            recalled = state_store.chain_of_recall(run_dir, b1_v2["recall_id"])
+            self.assertEqual(recalled["resolved_ticket_ids"], ["T-01", "T-02"])
+            self.assertEqual(len(recalled["inline_versions"]), 3)
+            self.assertEqual(len(recalled["spill_files"]), 3)
+            self.assertTrue(any(e["event_id"] == b2["event_id"] for e in recalled["events"]))
+
+    def test_active_session_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            run_dir = Path(tmp) / "run"
+            ws.mkdir()
+            run_dir.mkdir()
+            sf = state_store.write_active_session(ws, run_dir, "run-A", read_only=True)
+            self.assertTrue(sf.exists())
+            # Mismatched run_id must NOT delete active session
+            self.assertFalse(state_store.clear_active_session(ws, "run-B"))
+            self.assertTrue(sf.exists())
+            self.assertTrue(state_store.clear_active_session(ws, "run-A"))
+            self.assertFalse(sf.exists())
+
+    def test_pretool_gate_hook_commands_writes_and_empty_rundir(self) -> None:
         gate = SCRIPT_DIR / "pretool_gate.py"
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
-            run_dir = cwd / "run1"
-            run_dir.mkdir()
-            (cwd / ".superagent").mkdir()
+            run_dir = cwd / ".superagent" / "runs" / "run1"
+            run_dir.mkdir(parents=True)
             (cwd / ".superagent" / "active_session.json").write_text(
-                json.dumps({"run_dir": str(run_dir), "read_only": True, "forbidden_patterns": [r"curl"]}),
+                json.dumps(
+                    {
+                        "run_id": "run1",
+                        "run_dir": str(run_dir),
+                        "read_only": True,
+                        "allowed_write_prefixes": [str(run_dir)],
+                        "forbidden_patterns": [r"curl"],
+                    }
+                ),
                 encoding="utf-8",
             )
-            # PreToolUse blocks rm under read_only mandate
-            proc = subprocess.run(
-                [sys.executable, str(gate)],
-                input=json.dumps({
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(cwd),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf foo"}},
-                }),
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            out = json.loads(proc.stdout)
-            self.assertEqual(out["decision"], "deny")
 
-            # PostToolUse writes to ledger.jsonl and returns {}
-            proc2 = subprocess.run(
+            # 1. PreToolUse denies rm under read_only mandate
+            p_rm = subprocess.run(
                 [sys.executable, str(gate)],
-                input=json.dumps({
-                    "hookEventName": "PostToolUse",
-                    "cwd": str(cwd),
-                    "stepIdx": 7,
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
-                }),
+                input=json.dumps(
+                    {"hookEventName": "PreToolUse", "cwd": str(cwd), "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf foo"}}}
+                ),
                 text=True,
                 capture_output=True,
                 check=True,
             )
-            self.assertEqual(json.loads(proc2.stdout), {})
-            self.assertTrue((run_dir / "ledger.jsonl").exists())
+            self.assertEqual(json.loads(p_rm.stdout)["decision"], "deny")
+
+            # 2. PreToolUse denies write_file outside allowed_write_prefixes
+            p_write_bad = subprocess.run(
+                [sys.executable, str(gate)],
+                input=json.dumps(
+                    {"hookEventName": "PreToolUse", "cwd": str(cwd), "toolCall": {"name": "write_file", "args": {"Path": str(cwd / "src/model.py")}}}
+                ),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_write_bad.stdout)["decision"], "deny")
+
+            # 3. PreToolUse allows check inside run_dir
+            p_write_ok = subprocess.run(
+                [sys.executable, str(gate)],
+                input=json.dumps(
+                    {"hookEventName": "PreToolUse", "cwd": str(cwd), "toolCall": {"name": "write_file", "args": {"Path": str(run_dir / "spill/note.md")}}}
+                ),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_write_ok.stdout)["decision"], "ask")
+
+            # 4. PostToolUse logs standard ledger event
+            p_post = subprocess.run(
+                [sys.executable, str(gate)],
+                input=json.dumps(
+                    {"hookEventName": "PostToolUse", "cwd": str(cwd), "stepIdx": 7, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+                ),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_post.stdout), {})
+            ledger_entries = state_store.load_ledger(run_dir)
+            self.assertEqual(len(ledger_entries), 1)
+            self.assertTrue(ledger_entries[0]["event_id"].startswith("EVT-"))
+
+            # 5. Empty run_dir in active_session.json must NOT write ledger.jsonl into cwd
+            (cwd / ".superagent" / "active_session.json").write_text(json.dumps({"run_dir": ""}), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(gate)],
+                input=json.dumps({"hookEventName": "PostToolUse", "cwd": str(cwd), "toolCall": {"name": "run_command", "args": {}}}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertFalse((cwd / "ledger.jsonl").exists())
+
+    def test_fast_watch_deterministic_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            good_log = tdir / "train_ok.log"
+            good_log.write_text("step=100 loss=0.412 grad_norm=0.81\n", encoding="utf-8")
+            bad_log = tdir / "train_bad.log"
+            bad_log.write_text("step=200 loss=NaN\nRuntimeError: CUDA out of memory\n", encoding="utf-8")
+            metrics = tdir / "eval.json"
+            metrics.write_text(json.dumps({"success_rate": 0.42, "ate_m": 0.08}), encoding="utf-8")
+
+            ok_res = fast_watch.run_fast_watch(
+                domain="physical_ai",
+                log_file=str(good_log),
+                metrics_json=str(metrics),
+                min_thresholds={"success_rate": 0.40},
+                max_thresholds={"ate_m": 0.10},
+            )
+            self.assertFalse(ok_res["triggered"])
+
+            bad_res = fast_watch.run_fast_watch(
+                domain="physical_ai",
+                log_file=str(bad_log),
+                metrics_json=str(metrics),
+                min_thresholds={"success_rate": 0.55},
+            )
+            self.assertTrue(bad_res["triggered"])
+            self.assertGreaterEqual(len(bad_res["reasons"]), 2)
+            self.assertEqual(bad_res["suggested_workflow_args"]["domain"], "physical_ai")
 
 
 if __name__ == "__main__":

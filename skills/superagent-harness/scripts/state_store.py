@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 VALID_ADMISSION_MODES = ("off", "observe", "auto")
 VALID_TASK_KINDS = (
     "literature_survey",
@@ -56,18 +61,51 @@ def sha256_json(obj: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def append_ledger(run_dir: Path, event_type: str, data: dict[str, Any], parent_ids: list[str] | None = None) -> dict[str, Any]:
-    """Append an immutable Chain-of-Recall event to ledger.jsonl."""
+def safe_int(value: Any, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    try:
+        num = int(value) if value is not None else default
+    except (TypeError, ValueError):
+        num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def append_ledger(
+    run_dir: Path,
+    event_type: str,
+    data: dict[str, Any],
+    parent_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Append an immutable Chain-of-Recall event to ledger.jsonl with file locking."""
     entry = {
         "event_id": make_id("EVT"),
         "timestamp": utc_now_iso(),
         "event_type": event_type,
-        "parent_ids": parent_ids or [],
+        "parent_ids": [str(p) for p in (parent_ids or []) if p],
         "data": data,
     }
-    ledger_path = run_dir / "ledger.jsonl"
+    ledger_path = Path(run_dir) / "ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
     with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(line)
+            fh.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return entry
 
 
@@ -123,6 +161,45 @@ def init_run(run_root: str | Path, objective: str, domain: str, admission_mode: 
     return meta
 
 
+def write_active_session(
+    workspace_dir: str | Path,
+    run_dir: str | Path,
+    run_id: str,
+    read_only: bool,
+    forbidden_patterns: list[str] | None = None,
+) -> Path:
+    """Create <workspace>/.superagent/active_session.json for lifecycle hooks."""
+    ws = Path(workspace_dir).expanduser().resolve()
+    run_path = Path(run_dir).expanduser().resolve()
+    session_file = ws / ".superagent" / "active_session.json"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": run_id,
+        "run_dir": str(run_path),
+        "read_only": bool(read_only),
+        "allowed_write_prefixes": [str(run_path)],
+        "forbidden_patterns": forbidden_patterns or [],
+        "created_at": utc_now_iso(),
+    }
+    session_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return session_file
+
+
+def clear_active_session(workspace_dir: str | Path, run_id: str) -> bool:
+    """Remove active_session.json only if it belongs to run_id."""
+    session_file = Path(workspace_dir).expanduser().resolve() / ".superagent" / "active_session.json"
+    if not session_file.exists():
+        return False
+    try:
+        data = json.loads(session_file.read_text(encoding="utf-8"))
+        if data.get("run_id") == run_id:
+            session_file.unlink()
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def validate_and_partition_tickets(
     run_dir: str | Path,
     tickets: list[dict[str, Any]],
@@ -155,8 +232,7 @@ def validate_and_partition_tickets(
             read_only = True
             use_isolated = False
 
-        max_repairs = int(mandate.get("max_repair_rounds", 1))
-        max_repairs = max(0, min(max_repairs, 3))
+        max_repairs = safe_int(mandate.get("max_repair_rounds"), default=1, lo=0, hi=3)
 
         worker_model = raw.get("worker_model", "inherit")
         if worker_model not in ("flash", "pro", "inherit", "flash_lite"):
@@ -174,7 +250,9 @@ def validate_and_partition_tickets(
                 "scope": str(mandate.get("scope", "Task-bounded read/analysis only")).strip(),
                 "non_goals": [str(x) for x in (mandate.get("non_goals") or [])],
                 "read_only": read_only,
-                "acceptance_criteria": [str(x) for x in (mandate.get("acceptance_criteria") or ["Provide verified evidence"])],
+                "acceptance_criteria": [
+                    str(x) for x in (mandate.get("acceptance_criteria") or ["Provide verified evidence"])
+                ],
                 "max_repair_rounds": max_repairs,
             },
         }
@@ -224,19 +302,46 @@ def validate_and_partition_tickets(
                 json.dumps(t_record, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
-            append_ledger(
+            evt = append_ledger(
                 run_path,
                 "TICKET_CREATED",
                 {
                     "ticket_id": t["ticket_id"],
                     "wave_index": wave_idx,
+                    "depends_on": t["depends_on"],
                     "mandate_hash": t["mandate_hash"],
                     "read_only": t["mandate"]["read_only"],
                 },
                 parent_ids=parents,
             )
+            t["created_event_id"] = evt["event_id"]
 
     return waves
+
+
+def check_metric_grounding(
+    metrics: list[dict[str, Any]],
+    verification_evidence: list[str],
+    detailed_body: str,
+) -> list[str]:
+    """Flag quantitative metric claims whose value/source cannot be found in evidence or spill text."""
+    corpus = "\n".join(str(x) for x in verification_evidence) + "\n" + detailed_body
+    corpus_lower = corpus.lower()
+    warnings: list[str] = []
+    for idx, m in enumerate(metrics):
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("metric_name") or f"metric[{idx}]")
+        val = str(m.get("value") or "").strip()
+        src = str(m.get("source_ref") or "").strip()
+        if not val:
+            warnings.append(f"{name}: missing metric value")
+            continue
+        if val.lower() not in corpus_lower:
+            warnings.append(f"{name}={val}: value not found in verification_evidence or detailed_body")
+        if not src:
+            warnings.append(f"{name}={val}: missing source_ref")
+    return warnings
 
 
 def spill_worker_result(
@@ -253,11 +358,14 @@ def spill_worker_result(
     spill_path = run_path / "spill" / f"{tid}_v{attempt}.md"
 
     detailed_body = str(result.get("detailed_body") or "").strip()
-    key_findings = result.get("key_findings") or []
-    artifacts = result.get("artifacts_created") or []
-    commands = result.get("commands_run") or []
-    evidence = result.get("verification_evidence") or []
-    blockers = result.get("blockers") or []
+    key_findings = [str(x) for x in (result.get("key_findings") or [])]
+    artifacts = [str(x) for x in (result.get("artifacts_created") or [])]
+    commands = [str(x) for x in (result.get("commands_run") or [])]
+    evidence = [str(x) for x in (result.get("verification_evidence") or [])]
+    blockers = [str(x) for x in (result.get("blockers") or [])]
+    metrics = [m for m in (result.get("metrics") or []) if isinstance(m, dict)]
+
+    metric_warnings = check_metric_grounding(metrics, evidence, detailed_body)
 
     spill_md = [
         f"# Spill Artifact `{recall_id}`",
@@ -271,19 +379,32 @@ def spill_worker_result(
         str(result.get("summary") or "").strip(),
         "",
         "## Key Findings",
-        *[f"- {item}" for item in key_findings],
+        *([f"- {item}" for item in key_findings] or ["- None"]),
+        "",
+        "## Reported Metrics",
+        *(
+            [
+                f"- `{m.get('dataset', '?')}` | `{m.get('metric_name', '?')}` = **{m.get('value', '?')}** "
+                f"(baseline: {m.get('baseline', 'n/a')}, source: `{m.get('source_ref', 'missing')}`)"
+                for m in metrics
+            ]
+            or ["- None"]
+        ),
+        "",
+        "## Metric Grounding Warnings",
+        *([f"- {w}" for w in metric_warnings] or ["- None"]),
         "",
         "## Verification Evidence",
-        *[f"- {item}" for item in evidence],
+        *([f"- {item}" for item in evidence] or ["- None"]),
         "",
         "## Commands Run",
-        *[f"- `{cmd}`" for cmd in commands],
+        *([f"- `{cmd}`" for cmd in commands] or ["- None"]),
         "",
         "## Artifacts Created / Modified",
-        *[f"- `{art}`" for art in artifacts],
+        *([f"- `{art}`" for art in artifacts] or ["- None"]),
         "",
         "## Blockers",
-        *([f"- {b}" for b in blockers] if blockers else ["- None"]),
+        *([f"- {b}" for b in blockers] or ["- None"]),
         "",
         "## Detailed Body",
         detailed_body or "_No additional body provided._",
@@ -301,10 +422,12 @@ def spill_worker_result(
         "title": ticket.get("title", tid),
         "attempt": attempt,
         "status": str(result.get("status") or "completed"),
-        "confidence": float(result.get("confidence", 0.0)),
+        "confidence": safe_float(result.get("confidence"), 0.0),
         "summary": summary_text,
-        "key_findings": [str(x)[:240] for x in key_findings[:6]],
-        "verification_evidence": [str(x)[:240] for x in evidence[:5]],
+        "key_findings": [x[:240] for x in key_findings[:6]],
+        "metrics": metrics[:10],
+        "metric_grounding_warnings": metric_warnings[:10],
+        "verification_evidence": [x[:240] for x in evidence[:5]],
         "artifacts_created": artifacts[:10],
         "blockers": blockers[:5],
         "spill_path": str(spill_path),
@@ -312,10 +435,19 @@ def spill_worker_result(
         "mandate_hash": ticket.get("mandate_hash", ""),
     }
 
-    inline_path = run_path / "inline" / f"{tid}.json"
-    inline_path.write_text(json.dumps(inline_brief, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Keep versioned inline brief AND latest pointer.
+    versioned_inline = run_path / "inline" / f"{tid}_v{attempt}.json"
+    versioned_inline.write_text(json.dumps(inline_brief, indent=2, ensure_ascii=False), encoding="utf-8")
+    latest_inline = run_path / "inline" / f"{tid}.json"
+    latest_inline.write_text(json.dumps(inline_brief, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    append_ledger(
+    parents = list(parent_recall_ids or [])
+    if ticket.get("created_event_id"):
+        parents.append(str(ticket["created_event_id"]))
+    else:
+        parents.append(tid)
+
+    evt = append_ledger(
         run_path,
         "WORKER_SPILLED",
         {
@@ -325,9 +457,11 @@ def spill_worker_result(
             "spill_path": str(spill_path),
             "spill_bytes": inline_brief["spill_bytes"],
             "status": inline_brief["status"],
+            "metric_warnings": len(metric_warnings),
         },
-        parent_ids=parent_recall_ids or [tid],
+        parent_ids=parents,
     )
+    inline_brief["event_id"] = evt["event_id"]
     return inline_brief
 
 
@@ -343,30 +477,110 @@ def load_ledger(run_dir: str | Path) -> list[dict[str, Any]]:
 
 
 def chain_of_recall(run_dir: str | Path, target_id: str) -> dict[str, Any]:
-    """Traverse causal links in ledger.jsonl for a ticket_id, recall_id, or event_id."""
+    """Recursively traverse causal links in ledger.jsonl & ticket DAG for any ticket_id, recall_id, or event_id."""
     run_path = Path(run_dir)
     entries = load_ledger(run_path)
-    matched: list[dict[str, Any]] = []
-    for entry in entries:
-        data = entry.get("data") or {}
-        if (
-            entry.get("event_id") == target_id
-            or data.get("ticket_id") == target_id
-            or data.get("recall_id") == target_id
-            or target_id in (entry.get("parent_ids") or [])
-        ):
-            matched.append(entry)
 
-    ticket_file = run_path / "tickets" / f"{target_id}.json"
-    inline_file = run_path / "inline" / f"{target_id}.json"
-    spills = sorted(str(p) for p in (run_path / "spill").glob(f"{target_id}*.md"))
+    # Index ledger events for bidirectional graph traversal.
+    by_event_id: dict[str, dict[str, Any]] = {}
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
+    events_by_token: dict[str, list[str]] = defaultdict(list)
+
+    for entry in entries:
+        eid = str(entry.get("event_id") or "")
+        if not eid:
+            continue
+        by_event_id[eid] = entry
+        data = entry.get("data") or {}
+        for token_key in ("ticket_id", "recall_id"):
+            val = data.get(token_key)
+            if val:
+                events_by_token[str(val)].append(eid)
+        for pid in entry.get("parent_ids") or []:
+            children_by_parent[str(pid)].append(eid)
+            events_by_token[str(pid)].append(eid)
+
+    # Load all tickets to resolve depends_on links too.
+    all_tickets: dict[str, dict[str, Any]] = {}
+    for tf in sorted((run_path / "tickets").glob("*.json")):
+        tdata = json.loads(tf.read_text(encoding="utf-8"))
+        all_tickets[tdata["ticket_id"]] = tdata
+
+    seed_events: list[str] = []
+    if target_id in by_event_id:
+        seed_events.append(target_id)
+    seed_events.extend(events_by_token.get(target_id, []))
+
+    visited_events: set[str] = set()
+    visited_tickets: set[str] = set()
+    if target_id in all_tickets:
+        visited_tickets.add(target_id)
+
+    queue: deque[str] = deque(seed_events)
+    while queue:
+        eid = queue.popleft()
+        if eid in visited_events or eid not in by_event_id:
+            continue
+        visited_events.add(eid)
+        ev = by_event_id[eid]
+        data = ev.get("data") or {}
+        if data.get("ticket_id"):
+            visited_tickets.add(str(data["ticket_id"]))
+        for pid in ev.get("parent_ids") or []:
+            if pid in by_event_id and pid not in visited_events:
+                queue.append(pid)
+            for linked in events_by_token.get(pid, []):
+                if linked not in visited_events:
+                    queue.append(linked)
+        for child_eid in children_by_parent.get(eid, []):
+            if child_eid not in visited_events:
+                queue.append(child_eid)
+        if data.get("recall_id"):
+            for child_eid in children_by_parent.get(str(data["recall_id"]), []):
+                if child_eid not in visited_events:
+                    queue.append(child_eid)
+
+    # Expand upstream/downstream ticket dependencies and include their events.
+    t_queue = deque(sorted(visited_tickets))
+    while t_queue:
+        tid = t_queue.popleft()
+        t = all_tickets.get(tid)
+        if not t:
+            continue
+        for dep in t.get("depends_on") or []:
+            if dep not in visited_tickets:
+                visited_tickets.add(dep)
+                t_queue.append(dep)
+        for other_tid, other_t in all_tickets.items():
+            if tid in (other_t.get("depends_on") or []) and other_tid not in visited_tickets:
+                visited_tickets.add(other_tid)
+                t_queue.append(other_tid)
+
+    for tid in sorted(visited_tickets):
+        for eid in events_by_token.get(tid, []):
+            visited_events.add(eid)
+
+    ordered_events = [e for e in entries if e.get("event_id") in visited_events]
+    resolved_tickets = [all_tickets[tid] for tid in sorted(visited_tickets) if tid in all_tickets]
+
+    inline_versions: list[dict[str, Any]] = []
+    spill_files: list[str] = []
+    for tid in sorted(visited_tickets):
+        for inf in sorted((run_path / "inline").glob(f"{tid}_v*.json")):
+            inline_versions.append(json.loads(inf.read_text(encoding="utf-8")))
+        if not inline_versions:
+            legacy = run_path / "inline" / f"{tid}.json"
+            if legacy.exists():
+                inline_versions.append(json.loads(legacy.read_text(encoding="utf-8")))
+        spill_files.extend(sorted(str(p) for p in (run_path / "spill").glob(f"{tid}*.md")))
 
     return {
         "target_id": target_id,
-        "events": matched,
-        "ticket": json.loads(ticket_file.read_text(encoding="utf-8")) if ticket_file.exists() else None,
-        "inline": json.loads(inline_file.read_text(encoding="utf-8")) if inline_file.exists() else None,
-        "spill_files": spills,
+        "resolved_ticket_ids": sorted(visited_tickets),
+        "events": ordered_events,
+        "tickets": resolved_tickets,
+        "inline_versions": inline_versions,
+        "spill_files": sorted(set(spill_files)),
     }
 
 
@@ -395,7 +609,11 @@ def main() -> None:
     elif args.cmd == "status":
         run_path = Path(args.run_dir)
         entries = load_ledger(run_path)
-        meta = json.loads((run_path / "run_meta.json").read_text(encoding="utf-8")) if (run_path / "run_meta.json").exists() else {}
+        meta = (
+            json.loads((run_path / "run_meta.json").read_text(encoding="utf-8"))
+            if (run_path / "run_meta.json").exists()
+            else {}
+        )
         print(json.dumps({"meta": meta, "event_count": len(entries), "events": entries}, indent=2, ensure_ascii=False))
 
 

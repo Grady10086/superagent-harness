@@ -1,0 +1,41 @@
+{
+  "name": "superagent-harness",
+  "version": "0.2.0",
+  "entry": "scripts/harness_wf.py",
+  "description": "DeepSeek-inspired Super-Agent Research Harness for Physical AI, Spatial Intelligence, and Multimodal LLM workflows.",
+  "argsSchema": {
+    "type": "object",
+    "required": ["objective"],
+    "properties": {
+      "objective": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Clear research or engineering objective"
+      },
+      "domain": {
+        "type": "string",
+        "enum": ["physical_ai", "spatial_intelligence", "mllm", "general_research"],
+        "default": "general_research"
+      },
+      "admission_mode": {
+        "type": "string",
+        "enum": ["off", "observe", "auto"],
+        "default": "observe"
+      },
+      "max_parallel": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8,
+        "default": 4
+      },
+      "run_root": {
+        "type": "string",
+        "description": "Optional override directory for .superagent/runs"
+      },
+      "state_store_path": {
+        "type": "string",
+        "description": "Optional explicit path to state_store.py"
+      }
+    }
+  }
+}

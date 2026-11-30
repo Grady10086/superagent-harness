@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile and AST-check Python scripts
+        run: |
+          python3 -m py_compile skills/superagent-harness/scripts/state_store.py skills/superagent-harness/scripts/pretool_gate.py skills/superagent-harness/scripts/fast_watch.py skills/superagent-harness/scripts/test_harness.py
+          python3 -c '
+          import ast, pathlib
+          src = pathlib.Path("skills/superagent-harness/scripts/harness_wf.py").read_text(encoding="utf-8")
+          compile(src, "harness_wf.py", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+          print("Valid top-level-await workflow script: harness_wf.py")
+          '
+      - name: Validate JSON configs
+        run: |
+          python3 -c '
+          import json, pathlib
+          for p in ["plugin.json", "hooks.json", "skills/superagent-harness/workflow.json"]:
+              json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+              print("Valid JSON:", p)
+          '
+      - name: Run unit tests
+        run: python3 skills/superagent-harness/scripts/test_harness.py -v

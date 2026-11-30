@@ -5,8 +5,8 @@ description: >-
   Intelligence, and Multimodal LLM (MLLM) workflows. Use when orchestrating
   multi-step AI research, paper/codebase audits, parallel experiment pipelines,
   or scheduled monitoring using Router-Worker decoupling, Ticket & Mandate
-  admission gates, Inline/Spill + Chain-of-Recall memory, and Watchdog
-  verification.
+  admission gates, Inline/Spill + Chain-of-Recall memory, Watchdog verification,
+  and zero-token Fast-Path monitoring.
 ---
 
 # Super-Agent Research Harness
@@ -22,7 +22,7 @@ Run structured, bounded, high-signal multi-agent workflows modeled on **DeepSeek
 
 ## Quick Execution (`run_workflow`)
 
-Invoke `run_workflow` with `ScriptPath` pointing to [harness_wf.py](./scripts/harness_wf.py) (expand `~` to the user's home directory, or resolve the active workspace `.agents/plugins/superagent-harness/...` path):
+Invoke `run_workflow` with `ScriptPath` pointing to [harness_wf.py](./scripts/harness_wf.py) (expand `~` to the user's home directory, or resolve the active workspace `.agents/plugins/superagent-harness/...` path). Argument types and defaults are documented in [workflow.json](./workflow.json):
 
 ```json
 {
@@ -49,25 +49,29 @@ Invoke `run_workflow` with `ScriptPath` pointing to [harness_wf.py](./scripts/ha
 
 ## Workflow Stages
 
-1. **Deterministic Admission (`state_store.py`)**: Fast non-LLM filter validates `objective`, `domain`, `admission_mode`, and blocks injection/destructive shell patterns before spawning any agent.
-2. **Router (`flash`)**: Decomposes the objective into a DAG of Tickets, each locked with an immutable **Mandate** (`scope`, `non_goals`, `read_only`, `acceptance_criteria`, `max_repair_rounds`).
-3. **Parallel Workers (`parallel` + `workspace="branch"` in `auto` code edits)**: Executes wave by wave. Full outputs spill to `spill/<ticket_id>_v<attempt>.md`; only compact Inline Briefs (`inline/<ticket_id>.json`) and `recall_id`s propagate downstream.
-4. **Watchdog & Verifier**: Independent persistent `flash` auditor checks Inline Briefs (and reads `spill_path` when needed) against each Ticket's Mandate. In `auto` mode, failed tickets trigger bounded repair waves.
-5. **Synthesizer**: Produces `final_report.md` with a **Chain of Recall** index table.
+1. **Deterministic Admission & Session Hook (`state_store.py`)**: Fast non-LLM filter validates `objective`, `domain`, `admission_mode`, blocks injection/destructive shell patterns, and manages `<workspace>/.superagent/active_session.json` for the run lifetime.
+2. **Router (`flash`, 1-retry self-healing)**: Decomposes the objective into a DAG of Tickets locked with immutable **Mandates** (`scope`, `non_goals`, `read_only`, `acceptance_criteria`, `max_repair_rounds`).
+3. **Fault-Tolerant Parallel Workers (`parallel`)**: Executes wave by wave; per-ticket failures spill cleanly as `blocked` without cancelling sibling workers. Workers report structured `metrics` cross-checked by deterministic **Metric Grounding**; full bodies spill to `spill/<ticket_id>_v<attempt>.md` while versioned Inline Briefs (`inline/<ticket_id>_v<attempt>.json`) propagate downstream.
+4. **Multi-Round Watchdog & Verifier**: Persistent `flash` auditor checks Inline Briefs, `metric_grounding_warnings`, and `spill_path` files against Mandates, driving bounded repair rounds (`while` loop up to `max_repair_rounds`) in `auto` mode.
+5. **Synthesizer**: Produces `final_report.md` (with a `> [!WARNING]` verification banner if any ticket remains unverified) and a **Chain of Recall** table.
 
 ## Chain of Recall & Run Inspection
 
-Inspect any run's causal history (`EVENT -> TICKET -> WORKER -> SPILL -> VERDICT`) without loading full logs into chat context:
+Traverse causal history recursively (`EVT <-> TICKET <-> REC <-> WATCHDOG`, upstream & downstream dependencies) by passing any `ticket_id`, `recall_id`, or `event_id`:
 
 ```bash
-python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py recall --run-dir <run_dir> --target-id T-01
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py recall --run-dir <run_dir> --target-id REC-T-01-v1
 python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py status --run-dir <run_dir>
 ```
 
-## Scheduled Background Watchdog & Strict Hooks
+## Fast-Path Monitoring (`/schedule`) & Strict Hooks
 
-- **Background monitoring**: Pair with `/schedule` to run periodic `observe`-mode checks (e.g., training log anomaly scans, arXiv/repo updates, or benchmark regression audits) that open Tickets only when anomalies trigger.
-- **Strict `PreToolUse` Mandate Gate**: By default `superagent-mandate-gate` in `hooks.json` is `"enabled": false` so everyday sessions are unaffected. To enforce read-only/forbidden command rules at tool level during an active session, create `<cwd>/.superagent/active_session.json` and set `"enabled": true` on `superagent-mandate-gate`.
+- **Zero-token Fast Path (`fast_watch.py`)**: Pair with `/schedule` to scan training logs (`NaN`, `CUDA OOM`, stalled mtime), metric JSON regressions, or git commits before invoking any LLM. Only trigger `harness_wf.py` when `fast_watch.py` exits with code `2`:
+  ```bash
+  python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/fast_watch.py \
+    --domain physical_ai --log-file runs/train.log --stale-minutes 30 --metrics-json runs/eval.json --min-thresholds '{"success_rate": 0.65}'
+  ```
+- **Strict `PreToolUse` Mandate Gate**: `superagent-mandate-gate` in `hooks.json` is `"enabled": false` by default. Enabling it enforces `read_only` command & `write_file`/`edit_file` path prefix restrictions whenever `active_session.json` is active.
 
 ## References
 
