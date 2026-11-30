@@ -275,6 +275,26 @@ class StateStoreTests(unittest.TestCase):
             self.assertGreaterEqual(len(bad_res["reasons"]), 2)
             self.assertEqual(bad_res["suggested_workflow_args"]["domain"], "physical_ai")
 
+    def test_zero_metric_grounding_and_init_project_agents(self) -> None:
+        warnings = state_store.check_metric_grounding(
+            [{"dataset": "TUM", "metric_name": "ATE", "value": 0.0, "baseline": "0.01", "source_ref": "eval.log:L1"}],
+            ["eval.log:L1 ATE=0.0"],
+            "Oracle ATE is 0.0",
+        )
+        self.assertEqual(warnings, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "my_vla_repo"
+            agents_path = state_store.init_project_agents(pdir, domain="physical_ai", admission_mode="observe")
+            self.assertTrue(agents_path.exists())
+            text = agents_path.read_text(encoding="utf-8")
+            self.assertIn("First Principles", text)
+            self.assertIn("physical_ai", text)
+            with self.assertRaises(FileExistsError):
+                state_store.init_project_agents(pdir, domain="mllm", admission_mode="auto", force=False)
+            state_store.init_project_agents(pdir, domain="mllm", admission_mode="auto", force=True)
+            self.assertIn("mllm", agents_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

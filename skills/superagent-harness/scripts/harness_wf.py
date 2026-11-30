@@ -57,24 +57,35 @@ state_store = _load_state_store()
 DOMAIN_GUIDANCE: dict[str, str] = {
     "physical_ai": (
         "Domain Focus: Physical AI (VLA, world models, sim-to-real, robotics control). "
-        "Explicitly verify action-space parameterization, control frequency, coordinate frames, "
-        "sim-to-real domain gap assumptions, seed variance, and safety/joint limits."
+        "Reason from first principles (dynamics, DOFs, latency, observability): explicitly verify "
+        "action-space parameterization/units, control frequency, coordinate frames, sim-to-real domain gap "
+        "assumptions, seed variance, and safety/joint limits."
     ),
     "spatial_intelligence": (
         "Domain Focus: Spatial Intelligence (3D reconstruction, 3DGS, NeRF, SLAM, spatial VLM benchmarks). "
-        "Explicitly verify SE(3) / coordinate conventions, camera intrinsics/extrinsics, metric scale, "
+        "Reason from first principles (projective geometry, SE(3)/Sim(3) group structure, scale identifiability): "
+        "explicitly verify coordinate conventions, camera intrinsics/extrinsics, metric scale, "
         "occlusion/view-consistency edge cases, and quantitative 3D metrics (Chamfer, PSNR, ATE)."
     ),
     "mllm": (
         "Domain Focus: Multimodal Large Language Models (vision/audio/video encoders, alignment, reasoning, evals). "
-        "Explicitly verify visual token / patch budget, prompt leakage, zero-shot vs fine-tuned parity, "
+        "Reason from first principles (information bottleneck, token budget, causal attribution): "
+        "explicitly verify visual token / patch budget, prompt or benchmark leakage, zero-shot vs fine-tuned parity, "
         "hallucination benchmarks, and ablation rigor."
     ),
     "general_research": (
-        "Domain Focus: AI Research & Engineering. Explicitly verify baseline parity, experimental controls, "
-        "reproducibility, and concrete file/command evidence."
+        "Domain Focus: AI Research & Engineering. Reason from first principles (causal isolation, falsifiability, "
+        "minimal baselines): explicitly verify baseline parity, experimental controls, reproducibility, and concrete file/command evidence."
     ),
 }
+
+FIRST_PRINCIPLES_DIRECTIVE = (
+    "First-Principles & Epistemic Protocol: "
+    "(1) Reduce to fundamental axioms/invariants rather than surface analogies; "
+    "(2) Separate Observed Facts (file:line, stdout, equations) from Derivations and Hypotheses; "
+    "(3) Apply Inversion/Falsification first—check how the claim or implementation could silently fail or leak; "
+    "(4) Prefer the minimal causal baseline over unjustified complexity."
+)
 
 ROUTER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -245,6 +256,7 @@ def build_worker_prompt(
 - If `read_only` is true, DO NOT edit, create, or delete repository files or run mutating commands.
 - Stay strictly inside `scope` and respect `non_goals`.
 - Every claim in `key_findings` and every number in `metrics` MUST appear verbatim with its `source_ref` in `verification_evidence` or `detailed_body`.{branch_note}
+- {FIRST_PRINCIPLES_DIRECTIVE}
 
 ## Predecessor Inline Context & Chain-of-Recall Pointers
 If you need deeper raw details from a predecessor ticket, read its `spill_path` directly with `read_file`:
@@ -328,8 +340,9 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
 ## Environment & Policy
 - {ws_summary}
 - {domain_note}
+- {FIRST_PRINCIPLES_DIRECTIVE}
 - Admission Mode: `{admission_mode}` (`off` = plan only; `observe` = read-only research/audit; `auto` = allows code edits & repair).
-- Use `T-01`, `T-02`, ... for `ticket_id`.
+- Use `T-01`, `T-02`, ... for `ticket_id`. Decompose along causal bottlenecks, invariants, and falsifiable hypotheses rather than superficial file splits.
 - Keep `depends_on` minimal so independent tickets run concurrently in parallel waves.
 - Use `worker_model: "flash"` for literature triage / fast checks, and `"pro"` or `"inherit"` for deep mathematical, spatial, MLLM, or coding tasks.
 - Set `use_isolated_workspace: true` ONLY for parallel/independent code-editing experiments under `auto` mode whose outputs do not need to be directly inherited on disk by downstream tickets.
@@ -412,7 +425,7 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
         watchdog = agent(
             "You are an independent Watchdog & Mandate Verifier. You never write production code or do the worker's job; "
             "you strictly audit Inline Briefs (and selectively read spill_path files when evidence looks thin or metric_grounding_warnings is non-empty) "
-            "against each Ticket's immutable Mandate.",
+            "against each Ticket's immutable Mandate. Challenge hand-waving, analogy-copying, and unverified hypotheses from first principles.",
             role="Watchdog & Verifier",
             model="flash",
         )

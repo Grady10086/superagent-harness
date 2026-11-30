@@ -73,7 +73,17 @@ python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/sc
   ```
 - **Strict `PreToolUse` Mandate Gate**: `superagent-mandate-gate` in `hooks.json` is `"enabled": false` by default. Enabling it enforces `read_only` command & `write_file`/`edit_file` path prefix restrictions whenever `active_session.json` is active.
 
+## Zero-Prompt Project Setup
+
+Scaffold a project-level `AGENTS.md` (with domain defaults + First-Principles reasoning protocol) in one command:
+
+```bash
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py \
+  init-project --project-dir /path/to/your-repo --domain physical_ai --admission-mode observe
+```
+
 ## References
 
 - Architecture & DeepSeek Harness mapping: [architecture.md](./references/architecture.md)
 - Ticket, Mandate, Worker, and Watchdog schemas: [schemas.md](./references/schemas.md)
+- Project-level `AGENTS.md` template: [project-agents-template.md](./references/project-agents-template.md)

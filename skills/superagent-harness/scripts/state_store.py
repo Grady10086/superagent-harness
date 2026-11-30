@@ -332,7 +332,8 @@ def check_metric_grounding(
         if not isinstance(m, dict):
             continue
         name = str(m.get("metric_name") or f"metric[{idx}]")
-        val = str(m.get("value") or "").strip()
+        raw_val = m.get("value")
+        val = "" if raw_val is None else str(raw_val).strip()
         src = str(m.get("source_ref") or "").strip()
         if not val:
             warnings.append(f"{name}: missing metric value")
@@ -584,6 +585,52 @@ def chain_of_recall(run_dir: str | Path, target_id: str) -> dict[str, Any]:
     }
 
 
+DOMAIN_INVARIANTS: dict[str, str] = {
+    "physical_ai": "Dynamics, action-space units/bounds, control frequency (Hz), coordinate frames, sim-to-real observability/gap, and physical safety limits.",
+    "spatial_intelligence": "SE(3)/Sim(3) transforms, camera convention (w2c vs c2w, OpenCV vs OpenGL), intrinsics (fx, fy, cx, cy), metric scale, occlusion, and 3D metrics (Chamfer, PSNR, ATE).",
+    "mllm": "Visual token/patch budget, modality alignment bottleneck, prompt/benchmark leakage, zero-shot vs fine-tuned parity, and hallucination grounding.",
+    "general_research": "Causal variable isolation, minimal null/ablation baseline, reproducibility, and concrete file/command evidence.",
+}
+
+
+def init_project_agents(
+    project_dir: str | Path,
+    domain: str = "general_research",
+    admission_mode: str = "observe",
+    force: bool = False,
+) -> Path:
+    """Scaffold a project-level AGENTS.md with Super-Agent & First-Principles defaults."""
+    if domain not in VALID_DOMAINS:
+        raise ValueError(f"Invalid domain '{domain}'. Expected one of {VALID_DOMAINS}.")
+    if admission_mode not in VALID_ADMISSION_MODES:
+        raise ValueError(f"Invalid admission_mode '{admission_mode}'. Expected one of {VALID_ADMISSION_MODES}.")
+
+    target_dir = Path(project_dir).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    agents_path = target_dir / "AGENTS.md"
+    if agents_path.exists() and not force:
+        raise FileExistsError(f"{agents_path} already exists (pass force=True / --force to overwrite).")
+
+    invariants = DOMAIN_INVARIANTS[domain]
+    content = f"""# Project Super-Agent & First-Principles Defaults
+
+## Workflow Routing
+- Default orchestration: For multi-step research, codebase/paper audits, experiment design, or evaluation pipelines, use the `superagent-harness` skill (`run_workflow` -> `harness_wf.py`) instead of a single monolithic loop.
+- Simple 1-2 step questions or single-file lookups: answer directly without spawning a full workflow DAG.
+- Default `domain`: `{domain}`
+- Default `admission_mode`: `{admission_mode}` (switch to `auto` only when explicitly asked to edit code or run mutating experiments).
+
+## Thinking & Verification Protocol
+1. **First Principles**: Decompose problems into fundamental mathematical, physical, geometric, or systems axioms rather than surface analogies.
+2. **Domain Invariants ({domain})**: {invariants}
+3. **Fact vs. Inference Separation**: Strictly separate Observed Facts (`file:line`, stdout, exact metrics) from Derivations and Hypotheses.
+4. **Inversion & Falsification First**: Proactively hunt for silent failure modes (unit/frame mismatches, data/prompt leakage, numerical instability, confounding baselines) before accepting results.
+5. **Minimal Causal Baseline**: Verify the simplest causal baseline or reproduction before introducing complexity.
+"""
+    agents_path.write_text(content, encoding="utf-8")
+    return agents_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Super-Agent Harness state store & Chain-of-Recall CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -593,6 +640,12 @@ def main() -> None:
     p_init.add_argument("--objective", required=True)
     p_init.add_argument("--domain", default="general_research")
     p_init.add_argument("--admission-mode", default="observe")
+
+    p_proj = sub.add_parser("init-project")
+    p_proj.add_argument("--project-dir", required=True)
+    p_proj.add_argument("--domain", default="general_research", choices=VALID_DOMAINS)
+    p_proj.add_argument("--admission-mode", default="observe", choices=VALID_ADMISSION_MODES)
+    p_proj.add_argument("--force", action="store_true")
 
     p_recall = sub.add_parser("recall")
     p_recall.add_argument("--run-dir", required=True)
@@ -604,6 +657,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.cmd == "init":
         print(json.dumps(init_run(args.run_root, args.objective, args.domain, args.admission_mode), indent=2))
+    elif args.cmd == "init-project":
+        out = init_project_agents(args.project_dir, args.domain, args.admission_mode, force=args.force)
+        print(json.dumps({"agents_path": str(out), "domain": args.domain, "admission_mode": args.admission_mode}, indent=2))
     elif args.cmd == "recall":
         print(json.dumps(chain_of_recall(args.run_dir, args.target_id), indent=2, ensure_ascii=False))
     elif args.cmd == "status":

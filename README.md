@@ -34,6 +34,15 @@ git clone https://github.com/Grady10086/superagent-harness.git ~/.gemini/config/
 git clone https://github.com/Grady10086/superagent-harness.git .agents/plugins/superagent-harness
 ```
 
+## Zero-Prompt Project Setup (with First-Principles Defaults)
+
+Generate a project-root `AGENTS.md` that locks your project's `domain`, `admission_mode`, and First-Principles / Falsification thinking protocol so every new session starts ready without extra prompting:
+
+```bash
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py \
+  init-project --project-dir /path/to/your-repo --domain physical_ai --admission-mode observe
+```
+
 ## Verification
 
 Run unit tests (Python 3.8+, stdlib only):
