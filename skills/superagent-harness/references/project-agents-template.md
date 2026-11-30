@@ -24,5 +24,5 @@ Copy the template below to `<your-project-root>/AGENTS.md` (or generate it autom
 
 ```bash
 python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py \
-  init-project --project-dir /path/to/your-repo --domain spatial_intelligence --admission-mode observe
+  init-project --project-dir /path/to/your-repo --domain spatial_intelligence --admission-mode observe --with-gitignore
 ```

@@ -295,6 +295,16 @@ class StateStoreTests(unittest.TestCase):
             state_store.init_project_agents(pdir, domain="mllm", admission_mode="auto", force=True)
             self.assertIn("mllm", agents_path.read_text(encoding="utf-8"))
 
+            # Verify --with-gitignore creates baseline and preserves/dedupes existing lines
+            pdir2 = Path(tmp) / "my_spatial_repo"
+            pdir2.mkdir()
+            (pdir2 / ".gitignore").write_text("*.pt\ncustom_local/\n", encoding="utf-8")
+            state_store.init_project_agents(pdir2, domain="spatial_intelligence", admission_mode="observe", with_gitignore=True)
+            gi_text = (pdir2 / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn("custom_local/", gi_text)
+            self.assertIn(".superagent/runs/*/spill/", gi_text)
+            self.assertEqual(gi_text.splitlines().count("*.pt"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
