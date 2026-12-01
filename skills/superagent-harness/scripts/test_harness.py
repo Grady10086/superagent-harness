@@ -305,6 +305,46 @@ class StateStoreTests(unittest.TestCase):
             self.assertIn(".superagent/runs/*/spill/", gi_text)
             self.assertEqual(gi_text.splitlines().count("*.pt"), 1)
 
+    def test_quality_scorecard_and_evolution_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_root = Path(tmp) / ".superagent" / "runs"
+            meta = state_store.init_run(runs_root, "Eval spatial scale", "spatial_intelligence", "observe")
+            rdir = Path(meta["run_dir"])
+            waves = state_store.validate_and_partition_tickets(
+                rdir,
+                [{"ticket_id": "T-01", "title": "Check Sim(3)", "depends_on": [], "mandate": {}}],
+                admission_mode="observe",
+                parent_event_id=meta["init_event_id"],
+            )
+            state_store.spill_worker_result(
+                rdir,
+                waves[0][0],
+                {
+                    "status": "completed",
+                    "summary": "Checked Sim(3).",
+                    "metrics": [{"dataset": "ScanNet", "metric_name": "ATE", "value": "0.02", "baseline": "0.03", "source_ref": ""}],
+                    "verification_evidence": [],
+                    "detailed_body": "No exact match",
+                },
+            )
+            state_store.append_ledger(
+                rdir,
+                "WATCHDOG_VERDICT",
+                {"overall_passed": False, "verdicts": [{"ticket_id": "T-01", "status": "INSUFFICIENT_EVIDENCE", "reason": "Missing source_ref"}]},
+            )
+            state_store.append_ledger(rdir, "REPORT_SYNTHESIZED", {"report_path": str(rdir / "final_report.md")})
+
+            card = state_store.compute_quality_scorecard(runs_root)
+            self.assertEqual(card["total_runs"], 1)
+            self.assertEqual(card["completed_runs"], 1)
+            self.assertEqual(card["watchdog_first_pass_rate"], 0.0)
+            self.assertEqual(card["total_metric_warnings"], 2)
+            self.assertGreaterEqual(len(card["failure_patterns"]), 2)
+
+            evo_ev = state_store.record_evolution_event(runs_root, "EVOLUTION_PROPOSED", {"quality_score": card["quality_score"]})
+            self.assertTrue(evo_ev["event_id"].startswith("EVO-"))
+            self.assertTrue((runs_root.parent / "evolution_ledger.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

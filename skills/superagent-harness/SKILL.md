@@ -73,6 +73,18 @@ python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/sc
   ```
 - **Strict `PreToolUse` Mandate Gate**: `superagent-mandate-gate` in `hooks.json` is `"enabled": false` by default. Enabling it enforces `read_only` command & `write_file`/`edit_file` path prefix restrictions whenever `active_session.json` is active.
 
+## Quality-Driven Self-Evolution (`evolve_wf.py`)
+
+Measure Database (`.superagent/runs/*` ledger, Watchdog verdicts, metric grounding) and Codebase quality, and propose/verify regression-gated improvements:
+
+```bash
+# 1. Deterministic Quality Scorecard (zero LLM)
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/state_store.py \
+  evolve-scan --runs-root .superagent/runs
+```
+
+Or invoke `run_workflow` with `ScriptPath: "~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/evolve_wf.py"` (`Args`: `{"admission_mode": "observe", "test_cmd": "..."}`) to generate `evolution_proposals.md` (or test in `workspace="branch"` under `auto` mode).
+
 ## Zero-Prompt Project Setup
 
 Scaffold a project-level `AGENTS.md` (with domain defaults + First-Principles reasoning protocol) in one command:

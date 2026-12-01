@@ -682,6 +682,156 @@ def init_project_agents(
     return agents_path
 
 
+def compute_quality_scorecard(runs_root: str | Path) -> dict[str, Any]:
+    """Compute deterministic database/run-ledger quality telemetry for self-evolution."""
+    root = Path(runs_root).expanduser().resolve()
+    if not root.exists():
+        return {
+            "runs_root": str(root),
+            "total_runs": 0,
+            "completed_runs": 0,
+            "total_tickets": 0,
+            "blocked_tickets": 0,
+            "worker_failures": 0,
+            "watchdog_audits": 0,
+            "watchdog_first_pass_rate": 0.0,
+            "repair_waves": 0,
+            "total_metric_warnings": 0,
+            "quality_score": 0.0,
+            "failure_patterns": [],
+            "recent_runs": [],
+        }
+
+    run_dirs = sorted([p for p in root.iterdir() if p.is_dir() and (p / "ledger.jsonl").exists()])
+    total_runs = len(run_dirs)
+    completed_runs = 0
+    total_tickets = 0
+    blocked_tickets = 0
+    worker_failures = 0
+    watchdog_audits = 0
+    watchdog_first_passes = 0
+    repair_waves = 0
+    total_metric_warnings = 0
+    pattern_counts: dict[str, int] = defaultdict(int)
+    recent_runs: list[dict[str, Any]] = []
+
+    for rdir in run_dirs:
+        entries = load_ledger(rdir)
+        meta = (
+            json.loads((rdir / "run_meta.json").read_text(encoding="utf-8"))
+            if (rdir / "run_meta.json").exists()
+            else {"run_id": rdir.name}
+        )
+        run_tickets = 0
+        run_passed = None
+        has_report = False
+
+        for ev in entries:
+            etype = ev.get("event_type", "")
+            data = ev.get("data") or {}
+            if etype == "TICKET_CREATED":
+                total_tickets += 1
+                run_tickets += 1
+            elif etype == "WORKER_FAILED":
+                worker_failures += 1
+                pattern_counts[f"WORKER_FAILED: {str(data.get('error', 'unknown'))[:80]}"] += 1
+            elif etype == "ROUTER_VALIDATION_RETRY":
+                pattern_counts[f"ROUTER_RETRY: {str(data.get('error', 'unknown'))[:80]}"] += 1
+            elif etype == "WATCHDOG_VERDICT":
+                watchdog_audits += 1
+                passed = bool(data.get("overall_passed"))
+                run_passed = passed
+                if passed:
+                    watchdog_first_passes += 1
+                for v in data.get("verdicts") or []:
+                    if v.get("status") != "PASS":
+                        pattern_counts[f"WATCHDOG_{v.get('status')}: {str(v.get('reason', ''))[:80]}"] += 1
+            elif etype == "WATCHDOG_VERDICT_REPAIR":
+                repair_waves += 1
+            elif etype == "REPORT_SYNTHESIZED":
+                has_report = True
+                completed_runs += 1
+
+        for inf in sorted((rdir / "inline").glob("*_v*.json")):
+            brief = json.loads(inf.read_text(encoding="utf-8"))
+            if brief.get("status") == "blocked":
+                blocked_tickets += 1
+            warns = brief.get("metric_grounding_warnings") or []
+            total_metric_warnings += len(warns)
+            for w in warns:
+                pattern_counts[f"METRIC_WARNING: {str(w)[:80]}"] += 1
+
+        recent_runs.append(
+            {
+                "run_id": meta.get("run_id", rdir.name),
+                "domain": meta.get("domain", "unknown"),
+                "admission_mode": meta.get("admission_mode", "unknown"),
+                "tickets": run_tickets,
+                "watchdog_first_pass": run_passed,
+                "has_report": has_report,
+            }
+        )
+
+    completion_rate = (completed_runs / total_runs) if total_runs else 0.0
+    first_pass_rate = (watchdog_first_passes / watchdog_audits) if watchdog_audits else 1.0
+    non_blocked_rate = ((total_tickets - blocked_tickets) / total_tickets) if total_tickets else 1.0
+    warning_penalty = min(0.3, total_metric_warnings * 0.02)
+    quality_score = round(
+        max(0.0, 0.4 * completion_rate + 0.35 * first_pass_rate + 0.25 * non_blocked_rate - warning_penalty),
+        4,
+    )
+
+    top_patterns = [
+        {"pattern": pat, "count": cnt}
+        for pat, cnt in sorted(pattern_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+
+    return {
+        "runs_root": str(root),
+        "total_runs": total_runs,
+        "completed_runs": completed_runs,
+        "total_tickets": total_tickets,
+        "blocked_tickets": blocked_tickets,
+        "worker_failures": worker_failures,
+        "watchdog_audits": watchdog_audits,
+        "watchdog_first_pass_rate": round(first_pass_rate, 4),
+        "repair_waves": repair_waves,
+        "total_metric_warnings": total_metric_warnings,
+        "quality_score": quality_score,
+        "failure_patterns": top_patterns,
+        "recent_runs": recent_runs[-10:],
+    }
+
+
+def record_evolution_event(
+    runs_root: str | Path,
+    event_type: str,
+    data: dict[str, Any],
+) -> dict[str, Any]:
+    """Append an evolution telemetry record to <runs_root>/../evolution_ledger.jsonl."""
+    root = Path(runs_root).expanduser().resolve()
+    superagent_dir = root.parent if root.name == "runs" else root
+    superagent_dir.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "event_id": make_id("EVO"),
+        "timestamp": utc_now_iso(),
+        "event_type": event_type,
+        "data": data,
+    }
+    evo_path = superagent_dir / "evolution_ledger.jsonl"
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with evo_path.open("a", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(line)
+            fh.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    return entry
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Super-Agent Harness state store & Chain-of-Recall CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -705,6 +855,9 @@ def main() -> None:
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--run-dir", required=True)
+
+    p_evolve = sub.add_parser("evolve-scan")
+    p_evolve.add_argument("--runs-root", required=True)
 
     args = parser.parse_args()
     if args.cmd == "init":
@@ -732,6 +885,8 @@ def main() -> None:
             else {}
         )
         print(json.dumps({"meta": meta, "event_count": len(entries), "events": entries}, indent=2, ensure_ascii=False))
+    elif args.cmd == "evolve-scan":
+        print(json.dumps(compute_quality_scorecard(args.runs_root), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

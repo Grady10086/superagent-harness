@@ -19,9 +19,10 @@ jobs:
           python3 -m py_compile skills/superagent-harness/scripts/state_store.py skills/superagent-harness/scripts/pretool_gate.py skills/superagent-harness/scripts/fast_watch.py skills/superagent-harness/scripts/test_harness.py
           python3 -c '
           import ast, pathlib
-          src = pathlib.Path("skills/superagent-harness/scripts/harness_wf.py").read_text(encoding="utf-8")
-          compile(src, "harness_wf.py", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-          print("Valid top-level-await workflow script: harness_wf.py")
+          for wf in ["harness_wf.py", "evolve_wf.py"]:
+              src = pathlib.Path(f"skills/superagent-harness/scripts/{wf}").read_text(encoding="utf-8")
+              compile(src, wf, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+              print("Valid top-level-await workflow script:", wf)
           '
       - name: Validate JSON configs
         run: |
