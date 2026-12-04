@@ -13,6 +13,9 @@ This plugin adapts the core patterns from **DeepSeek Harness (`dsh`)** and *Expl
 | **Inline / Spill + Metric Grounding** | `spill_worker_result()` writes full `detailed_body` to `spill/<tid>_v<n>.md`, saves versioned `inline/<tid>_v<n>.json` + latest `inline/<tid>.json`, and runs `check_metric_grounding()` against reported metrics. |
 | **Recursive Chain of Recall** | File-locked `ledger.jsonl` links `RUN_INITIALIZED -> TICKET_CREATED -> WORKER_SPILLED -> WATCHDOG_VERDICT -> REPORT_SYNTHESIZED`; `chain_of_recall()` performs bidirectional BFS across events, `parent_ids`, and `depends_on`. |
 | **Multi-Round Watchdog & Verifier** | Persistent context-keeping `watchdog = agent(..., model="flash")` audits compliance and drives bounded `while` repair waves up to `max_repair_rounds <= 3`. |
+| **Mill's Law (Mechanical Gate + Blind Code Review)** | `verify_worker_output_mechanically()` blocks empty spin, dangling/0B files, syntax errors, and `read_only` violations; every code ticket spawns a context-isolated `Blind Code Reviewer` (stripped of Worker confidence/self-grade) that Watchdog cannot override. |
+| **Joint-Penalty & Order-Preservation ($C_{\max} < 1$)** | `compute_quality_scorecard()` caps joint turn/repair/warning penalties at `C_MAX = 0.25 < 1.0`, guaranteeing any verified run (`>= 0.75`) strictly outranks any unverified/cheating run (`<= 0.50`). |
+| **Scale-Out-Then-Scale-In Distillation** | `build_distilled_context_packet()` enforces an invariant prefix and isolates `quarantined_outputs` from `verified_distillates` before synthesis. |
 
 ## Domain Checklists for AI Research
 

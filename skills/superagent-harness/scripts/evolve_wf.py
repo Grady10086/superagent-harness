@@ -179,32 +179,64 @@ Never invent metrics or speculate without citing `evidence_refs` (run IDs, failu
         log(f"Observe mode: proposals saved to {proposals_md_path}")
         return str(proposals_md_path)
 
-    phase("Isolated Implementation & Regression Gate (auto)")
+    phase("Isolated Implementation & Blind Code Review Gate (auto)")
+    impl_schema = {
+        "type": "object",
+        "required": ["modified_files", "unified_diff", "test_command_run", "test_exit_code", "raw_test_stdout"],
+        "properties": {
+            "modified_files": {"type": "array", "items": {"type": "string"}},
+            "unified_diff": {"type": "string"},
+            "test_command_run": {"type": "string"},
+            "test_exit_code": {"type": "integer"},
+            "raw_test_stdout": {"type": "string"},
+        },
+    }
     implementer_prompt = f"""Implement ONLY the highest-confidence, non-breaking proposals below in this isolated branch workspace, and add regression tests where applicable.
-Run `{test_cmd or 'python3 -m unittest'}` after editing and report exact results.
+Run `{test_cmd or 'python3 -m unittest'}` and capture `git diff` plus exact raw test output. Do NOT include persuasive self-grading prose.
 
 ```json
 {json.dumps(plan['proposals'], indent=2, ensure_ascii=False)}
 ```
 """
-    impl_summary = await agent(
+    impl_artifact = await agent(
         implementer_prompt,
-        schema={"type": "string"},
+        schema=impl_schema,
         role="Evolution Implementer",
         workspace="branch",
         model="inherit",
     )
 
-    verdict = await agent(
-        f"Verify that the implemented evolution changes preserve or improve codebase quality and do not weaken existing tests or mandates.\n\n"
-        f"## Implementer Summary\n{impl_summary}\n\n"
-        f"## Baseline Test Status\n{test_status}",
-        schema=VERIFIER_SCHEMA,
-        role="Evolution Verifier",
-        model="flash",
+    mech_ok = (
+        int(impl_artifact.get("test_exit_code", 1)) == 0
+        and bool((impl_artifact.get("unified_diff") or "").strip())
     )
-    state_store.record_evolution_event(runs_root, "EVOLUTION_VERIFIED", {"verdict": verdict, "baseline_score": scorecard["quality_score"]})
-    log(f"Evolution Verifier: approved={verdict['approved']} | {verdict['summary']}")
+    verdict = await agent(
+        f"""You are a Context-Isolated Blind Code Reviewer enforcing Mill's Law on self-evolution patches.
+Audit ONLY the raw `unified_diff`, `test_exit_code`, and `raw_test_stdout` against the approved proposals.
+Reject immediately (`approved: false`) if:
+- `mech_ok` is False (`{mech_ok}`),
+- assertions/mandates/gates were weakened or deleted (reward hacking),
+- claimed changes in `proposals` are absent from `unified_diff`, or
+- new code lacks regression coverage.
+
+## Approved Proposals
+```json
+{json.dumps(plan['proposals'], indent=2, ensure_ascii=False)}
+```
+
+## Raw Implementation Artifact (No Self-Grading)
+```json
+{json.dumps(impl_artifact, indent=2, ensure_ascii=False)}
+```
+""",
+        schema=VERIFIER_SCHEMA,
+        role="Blind Evolution Code Reviewer",
+        model="inherit",
+    )
+    if not mech_ok:
+        verdict["approved"] = False
+    state_store.record_evolution_event(runs_root, "EVOLUTION_VERIFIED", {"verdict": verdict, "mechanical_ok": mech_ok, "baseline_score": scorecard["quality_score"]})
+    log(f"Blind Evolution Code Reviewer: approved={verdict['approved']} | {verdict['summary']}")
     return str(proposals_md_path)
 
 

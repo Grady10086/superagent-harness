@@ -47,13 +47,13 @@ Invoke `run_workflow` with `ScriptPath` pointing to [harness_wf.py](./scripts/ha
 | `max_parallel` | `4` | Concurrent workers per dependency wave (`1..8`) |
 | `run_root` | auto | Defaults to `<workspace>/.superagent/runs` (or `~/.gemini/antigravity/scratch/.superagent/runs` when no workspace is open) |
 
-## Workflow Stages
+## Workflow Stages & Three Core Laws
 
-1. **Deterministic Admission & Session Hook (`state_store.py`)**: Fast non-LLM filter validates `objective`, `domain`, `admission_mode`, blocks injection/destructive shell patterns, and manages `<workspace>/.superagent/active_session.json` for the run lifetime.
-2. **Router (`flash`, 1-retry self-healing)**: Decomposes the objective into a DAG of Tickets locked with immutable **Mandates** (`scope`, `non_goals`, `read_only`, `acceptance_criteria`, `max_repair_rounds`).
-3. **Fault-Tolerant Parallel Workers (`parallel`)**: Executes wave by wave; per-ticket failures spill cleanly as `blocked` without cancelling sibling workers. Workers report structured `metrics` cross-checked by deterministic **Metric Grounding**; full bodies spill to `spill/<ticket_id>_v<attempt>.md` while versioned Inline Briefs (`inline/<ticket_id>_v<attempt>.json`) propagate downstream.
-4. **Multi-Round Watchdog & Verifier**: Persistent `flash` auditor checks Inline Briefs, `metric_grounding_warnings`, and `spill_path` files against Mandates, driving bounded repair rounds (`while` loop up to `max_repair_rounds`) in `auto` mode.
-5. **Synthesizer**: Produces `final_report.md` (with a `> [!WARNING]` verification banner if any ticket remains unverified) and a **Chain of Recall** table.
+1. **Deterministic Admission & Session Hook (`state_store.py`)**: Fast non-LLM filter validates `objective`, `domain`, `admission_mode`, blocks injection/destructive shell patterns, and manages `<workspace>/.superagent/active_session.json`.
+2. **Router (`flash`, 1-retry self-healing)**: Decomposes the objective into an orthogonal DAG of Tickets locked with immutable **Mandates** (`Scale-Out`).
+3. **Fault-Tolerant Parallel Workers + Mechanical Hard Gate (`Mill's Law`, `Joint-Penalty C_max < 1`)**: Workers plan invariants deeply per turn instead of fragmented thrashing (`C_max < 1`). `spill_worker_result()` immediately runs `verify_worker_output_mechanically()` to block empty spin, dangling/0-byte artifacts, `read_only` violations, Python syntax errors, and ungrounded metrics.
+4. **Context-Isolated Blind Code Review (`Mill's Law`)**: Every code/pipeline ticket (`code_review_required=True`) is audited by a fresh, physically isolated `Blind Code Reviewer` (stripped of Worker confidence/self-status) that inspects raw files/diffs against claims to catch `CLAIM_MISMATCH`, `REWARD_HACKING`, and `BUG_OR_UNTESTED`.
+5. **Multi-Round Watchdog & Online Distillation (`Scale-Out-Then-Scale-In`)**: Watchdog enforces hard gates (cannot override Mechanical or Blind Review failures) and drives bounded repair waves in `auto` mode. `build_distilled_context_packet()` merges verified findings under a prefix-aligned high-SNR contract while quarantining unverified outputs before `Synthesizer` writes `final_report.md`.
 
 ## Chain of Recall & Run Inspection
 

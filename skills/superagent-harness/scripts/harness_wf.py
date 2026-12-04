@@ -80,11 +80,11 @@ DOMAIN_GUIDANCE: dict[str, str] = {
 }
 
 FIRST_PRINCIPLES_DIRECTIVE = (
-    "First-Principles & Epistemic Protocol: "
-    "(1) Reduce to fundamental axioms/invariants rather than surface analogies; "
-    "(2) Separate Observed Facts (file:line, stdout, equations) from Derivations and Hypotheses; "
-    "(3) Apply Inversion/Falsification first—check how the claim or implementation could silently fail or leak; "
-    "(4) Prefer the minimal causal baseline over unjustified complexity."
+    "First-Principles & Core Laws Protocol: "
+    "(1) First Principles: reduce to fundamental axioms/invariants rather than surface analogies; "
+    "(2) Epistemic Split: separate Observed Facts (file:line, stdout, equations) from Derivations and Hypotheses; "
+    "(3) Mill's Law: never self-certify without mechanical + raw artifact evidence (an independent Blind Reviewer will audit your raw code/diffs against your claims); "
+    "(4) Joint-Penalty Law (C_max < 1): plan invariants deeply upfront and batch independent tool calls in parallel rather than fragmented multi-turn thrashing—correctness strictly dominates brevity."
 )
 
 ROUTER_SCHEMA: dict[str, Any] = {
@@ -187,12 +187,36 @@ WATCHDOG_SCHEMA: dict[str, Any] = {
                 "required": ["ticket_id", "status", "reason", "repair_instruction"],
                 "properties": {
                     "ticket_id": {"type": "string"},
-                    "status": {"type": "string", "enum": ["PASS", "DRIFT", "INSUFFICIENT_EVIDENCE", "STALLED"]},
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "PASS",
+                            "DRIFT",
+                            "INSUFFICIENT_EVIDENCE",
+                            "STALLED",
+                            "MECHANICAL_FAIL",
+                            "BLIND_REVIEW_FAIL",
+                        ],
+                    },
                     "reason": {"type": "string"},
                     "repair_instruction": {"type": "string"},
                 },
             },
         },
+    },
+}
+
+BLIND_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdict", "summary", "discrepancies", "repair_instruction"],
+    "properties": {
+        "verdict": {
+            "type": "string",
+            "enum": ["PASS", "CLAIM_MISMATCH", "REWARD_HACKING", "BUG_OR_UNTESTED"],
+        },
+        "summary": {"type": "string"},
+        "discrepancies": {"type": "array", "items": {"type": "string"}},
+        "repair_instruction": {"type": "string"},
     },
 }
 
@@ -216,12 +240,13 @@ def build_worker_prompt(
     for dep_id in ticket["depends_on"]:
         brief = inline_map.get(dep_id)
         if brief:
+            mech_ok = (brief.get("mechanical_gate") or {}).get("mechanical_passed", True)
             dep_blocks.append(
                 json.dumps(
                     {
                         "recall_id": brief["recall_id"],
                         "ticket_id": dep_id,
-                        "status": brief["status"],
+                        "trust_tier": "VERIFIED_MECHANICAL" if mech_ok and brief["status"] != "blocked" else "QUARANTINED_CHECK_SPILL",
                         "summary": brief["summary"],
                         "key_findings": brief["key_findings"],
                         "spill_path": brief["spill_path"],
@@ -407,11 +432,20 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
                 state_store.append_ledger(run_dir, "WORKER_FAILED", {"ticket_id": tid, "attempt": attempt, "error": str(exc)})
 
             parent_recalls = [inline_map[d]["recall_id"] for d in ticket["depends_on"] if d in inline_map]
-            brief = state_store.spill_worker_result(run_dir, ticket, res, attempt=attempt, parent_recall_ids=parent_recalls)
+            brief = state_store.spill_worker_result(
+                run_dir,
+                ticket,
+                res,
+                attempt=attempt,
+                parent_recall_ids=parent_recalls,
+                workspace_dir=active_ws,
+                ws_mode=ws_mode,
+            )
             inline_map[tid] = brief
+            mech = brief["mechanical_gate"]
             log(
-                f"[{brief['recall_id']}] {tid} -> status={brief['status']}, "
-                f"spill={brief['spill_bytes']}B, metric_warnings={len(brief.get('metric_grounding_warnings') or [])}"
+                f"[{brief['recall_id']}] {tid} -> status={brief['status']}, mech={'PASS' if mech['mechanical_passed'] else 'FAIL'}, "
+                f"code_review_req={mech['code_review_required']}, spill={brief['spill_bytes']}B"
             )
             return brief
 
@@ -421,11 +455,113 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
                 chunk = wave[start : start + max_parallel]
                 await parallel(chunk, lambda t: run_one_ticket(t))
 
+        blind_reviews: dict[str, dict[str, Any]] = {}
+
+        async def run_blind_code_review_for_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
+            """Mill's Law: physically context-isolated Blind Code Reviewer (never sees Worker confidence/self-grade)."""
+            tid = ticket["ticket_id"]
+            brief = inline_map[tid]
+            mech = brief.get("mechanical_gate") or {}
+            blind_payload = {
+                "ticket_id": tid,
+                "title": ticket["title"],
+                "instructions": ticket["instructions"],
+                "mandate": ticket["mandate"],
+                "mechanical_hard_gate": mech,
+                "claimed_artifacts_created": brief.get("artifacts_created") or [],
+                "claimed_commands_run": brief.get("commands_run") or [],
+                "claimed_key_findings": brief.get("key_findings") or [],
+                "claimed_metrics": brief.get("metrics") or [],
+                "spill_path": brief.get("spill_path"),
+            }
+            blind_prompt = f"""You are a Context-Isolated Blind Code & Evidence Reviewer enforcing Mill's Law.
+You have ZERO shared context with the executing Worker, and the Worker's self-reported status/confidence has been stripped.
+Do NOT edit any files or run mutating commands.
+
+{domain_note}
+
+## Audit Protocol (Mill's Law)
+1. Inspect the actual modified/created files in `verified_artifacts` / `claimed_artifacts_created` AND read `spill_path` with `read_file` (plus read-only `git diff` / `git status` if applicable).
+2. Check for **CLAIM_MISMATCH**: did the Worker claim code edits, functions, tests, or experimental results that do NOT actually exist in the files/diffs?
+3. Check for **REWARD_HACKING**: did the Worker weaken/delete assertions, mock out the core logic under test, hardcode expected outputs, or bypass Mandate `non_goals`?
+4. Check for **BUG_OR_UNTESTED**: are there logic bugs, shape/frame/unit errors, unhandled edge cases, or missing verification tests?
+5. If `mechanical_hard_gate.mechanical_passed` is false, you MUST NOT return `PASS`.
+
+## Blind Review Input Packet
+```json
+{json.dumps(blind_payload, indent=2, ensure_ascii=False)}
+```
+"""
+            rev = await agent(
+                blind_prompt,
+                schema=BLIND_REVIEW_SCHEMA,
+                role=f"Blind Code Review: {tid}",
+                type_name="self",
+                workspace="inherit",
+                model="inherit",
+            )
+            blind_reviews[tid] = rev
+            state_store.append_ledger(
+                run_dir,
+                "BLIND_CODE_REVIEW",
+                {"ticket_id": tid, "recall_id": brief["recall_id"], **rev},
+                parent_ids=[brief.get("event_id", tid)],
+            )
+            log(f"[BlindReview {tid}] verdict={rev['verdict']} | {rev['summary'][:120]}")
+            return rev
+
+        async def run_needed_blind_reviews(target_tickets: list[dict[str, Any]]) -> None:
+            code_tickets = [
+                t
+                for t in target_tickets
+                if (inline_map.get(t["ticket_id"], {}).get("mechanical_gate") or {}).get("code_review_required")
+            ]
+            if not code_tickets:
+                return
+            phase("Context-Isolated Blind Code Review (Mill's Law)")
+            log(f"Running isolated Blind Code Review on {len(code_tickets)} code ticket(s)")
+            for start in range(0, len(code_tickets), max_parallel):
+                chunk = code_tickets[start : start + max_parallel]
+                await parallel(chunk, lambda t: run_blind_code_review_for_ticket(t))
+
+        def enforce_hard_gates_on_verdict(raw_verdict: dict[str, Any]) -> dict[str, Any]:
+            """Prevent Watchdog from overriding Mechanical Hard Gate or Blind Code Review failures."""
+            by_tid = {v["ticket_id"]: dict(v) for v in (raw_verdict.get("verdicts") or [])}
+            for tid, ticket in sorted(ticket_by_id.items()):
+                brief = inline_map.get(tid) or {}
+                mech = brief.get("mechanical_gate") or {"mechanical_passed": True, "hard_failures": []}
+                brev = blind_reviews.get(tid)
+                cur = by_tid.get(
+                    tid,
+                    {"ticket_id": tid, "status": "PASS", "reason": "Passed.", "repair_instruction": ""},
+                )
+                if not mech.get("mechanical_passed", True):
+                    hf_text = "; ".join(mech.get("hard_failures") or ["mechanical gate failed"])
+                    cur["status"] = "MECHANICAL_FAIL"
+                    cur["reason"] = f"Mechanical Hard Gate failed: {hf_text}"
+                    cur["repair_instruction"] = cur["repair_instruction"] or f"Fix mechanical hard-gate failures: {hf_text}"
+                elif brev and brev.get("verdict") != "PASS":
+                    disc = "; ".join(brev.get("discrepancies") or [brev.get("summary", "blind review failed")])
+                    cur["status"] = "BLIND_REVIEW_FAIL"
+                    cur["reason"] = f"Blind Code Review ({brev['verdict']}): {disc}"
+                    cur["repair_instruction"] = brev.get("repair_instruction") or cur["repair_instruction"] or f"Address blind code review defects: {disc}"
+                by_tid[tid] = cur
+
+            merged_list = [by_tid[tid] for tid in sorted(by_tid)]
+            overall_ok = bool(raw_verdict.get("overall_passed", True)) and all(v["status"] == "PASS" for v in merged_list)
+            return {
+                "overall_passed": overall_ok,
+                "summary": raw_verdict.get("summary", ""),
+                "verdicts": merged_list,
+            }
+
+        await run_needed_blind_reviews(list(ticket_by_id.values()))
+
         phase("Watchdog & Mandate Verifier")
         watchdog = agent(
-            "You are an independent Watchdog & Mandate Verifier. You never write production code or do the worker's job; "
-            "you strictly audit Inline Briefs (and selectively read spill_path files when evidence looks thin or metric_grounding_warnings is non-empty) "
-            "against each Ticket's immutable Mandate. Challenge hand-waving, analogy-copying, and unverified hypotheses from first principles.",
+            "You are an independent Watchdog & Mandate Verifier enforcing Mill's Law. You never write production code or do the worker's job; "
+            "you strictly audit Mechanical Hard Gate results, Blind Code Review verdicts, and Inline Briefs (reading spill_path files when evidence looks thin) "
+            "against each Ticket's immutable Mandate.",
             role="Watchdog & Verifier",
             model="flash",
         )
@@ -438,16 +574,18 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
                     "mandate": ticket["mandate"],
                     "mandate_hash": ticket["mandate_hash"],
                     "inline_brief": inline_map.get(tid),
+                    "blind_code_review": blind_reviews.get(tid),
                 })
             return json.dumps(items, indent=2, ensure_ascii=False)
 
-        verdict = await watchdog(
+        raw_verdict = await watchdog(
             f"Audit all completed tickets against their immutable Mandates. "
-            f"Verify evidence quality, metric grounding (`metric_grounding_warnings`), scope compliance, and {domain_note}\n\n"
+            f"Verify Mechanical Hard Gate compliance, Blind Code Review verdicts, metric grounding (`metric_grounding_warnings`), scope compliance, and {domain_note}\n\n"
             f"If a brief looks suspicious or lacks concrete numbers/citations, use `read_file` on its `spill_path`.\n\n"
             f"```json\n{build_audit_payload()}\n```",
             schema=WATCHDOG_SCHEMA,
         )
+        verdict = enforce_hard_gates_on_verdict(raw_verdict)
         state_store.append_ledger(run_dir, "WATCHDOG_VERDICT", {"round": 1, **verdict})
         log(f"Watchdog round 1: overall_passed={verdict['overall_passed']} | {verdict['summary']}")
 
@@ -472,37 +610,50 @@ Do NOT execute code, do NOT read large files, and do NOT solve the research task
                 chunk = repairable[start : start + max_parallel]
                 await parallel(chunk, lambda pair: run_one_ticket(pair[0], repair_instruction=pair[1]))
 
-            verdict = await watchdog(
-                f"Re-audit the repaired tickets (round {repair_round}, preserving prior context). Updated briefs:\n\n"
+            await run_needed_blind_reviews([pair[0] for pair in repairable])
+
+            raw_verdict = await watchdog(
+                f"Re-audit the repaired tickets (round {repair_round}, preserving prior context). Updated briefs & blind reviews:\n\n"
                 f"```json\n{build_audit_payload()}\n```",
                 schema=WATCHDOG_SCHEMA,
             )
+            verdict = enforce_hard_gates_on_verdict(raw_verdict)
             state_store.append_ledger(run_dir, "WATCHDOG_VERDICT_REPAIR", {"round": repair_round + 1, **verdict})
             log(f"Watchdog post-repair round {repair_round}: overall_passed={verdict['overall_passed']} | {verdict['summary']}")
 
         del watchdog
 
-        phase("Synthesizer: Chain-of-Recall Report")
-        synth_prompt = f"""You are the Research Synthesizer for run `{meta['run_id']}`.
-Produce a rigorous, structured final markdown report for the user's objective.
+        phase("Online Distillation & Synthesizer (Scale-Out-Then-Scale-In)")
+        wd_map = {v["ticket_id"]: v for v in verdict.get("verdicts", [])}
+        distilled_packet = state_store.build_distilled_context_packet(
+            objective=objective,
+            domain=domain,
+            tickets_by_id=ticket_by_id,
+            inline_map=inline_map,
+            blind_reviews=blind_reviews,
+            watchdog_verdicts=wd_map,
+        )
+        (run_dir / "distilled_packet.json").write_text(
+            json.dumps(distilled_packet, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
-## Objective
-{objective}
+        synth_prompt = f"""You are the Research Synthesizer for run `{meta['run_id']}` operating under the Scale-Out-Then-Scale-In Law.
 
-## {domain_note}
+## Prefix-Aligned Canonical Distillate Packet
+Use ONLY `verified_distillates` as established conclusions (read their `spill_path` with `read_file` when exact equations, diffs, or benchmark tables are needed).
+Treat `quarantined_outputs` strictly as unverified/disputed items—NEVER merge them as established facts!
+
+```json
+{json.dumps(distilled_packet, indent=2, ensure_ascii=False)}
+```
 
 ## Watchdog Final Verdict
 ```json
 {json.dumps(verdict, indent=2, ensure_ascii=False)}
 ```
 
-## Inline Briefs & Spill Pointers (Chain of Recall)
-Read any `spill_path` with `read_file` where you need exact equations, benchmark metrics, citations, or diffs before writing the report.
-```json
-{json.dumps(list(inline_map.values()), indent=2, ensure_ascii=False)}
-```
-
-Include a `Chain of Recall` table at the end mapping each `ticket_id` -> `recall_id` -> `spill_path` -> Watchdog status.
+Include a `Chain of Recall & Blind Review` table at the end mapping each `ticket_id` -> `recall_id` -> `spill_path` -> `Mechanical Gate` -> `Blind Code Review` -> `Watchdog Status`.
 Return the complete markdown report via `finish` (`type: string`).
 """
         final_report = await agent(synth_prompt, schema={"type": "string"}, role="Research Synthesizer", model="inherit")

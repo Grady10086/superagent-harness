@@ -468,6 +468,154 @@ class StateStoreTests(unittest.TestCase):
             hpc_pool.set_drain_flag(pool_ka, False)
             self.assertFalse(hpc_pool.pool_status(pool_ka)["draining"])
 
+    def test_mills_law_mechanical_gate_cmax_order_and_scale_in_distillation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            valid_py = ws / "solver.py"
+            valid_py.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            bad_py = ws / "broken.py"
+            bad_py.write_text("def oops(:\n    pass\n", encoding="utf-8")
+            empty_py = ws / "empty.py"
+            empty_py.write_text("", encoding="utf-8")
+
+            code_ticket = {
+                "ticket_id": "T-01",
+                "title": "Implement solver",
+                "task_kind": "code_experiment",
+                "wave_index": 0,
+                "mandate": {"read_only": False},
+            }
+
+            # 1. Dangling missing file, 0B file, syntax error, and zero evidence must hard-fail
+            bad_gate = state_store.verify_worker_output_mechanically(
+                code_ticket,
+                {
+                    "status": "completed",
+                    "summary": "Implemented everything perfectly.",
+                    "detailed_body": "Done.",
+                    "artifacts_created": ["missing.py", "empty.py", "broken.py"],
+                    "commands_run": [],
+                    "verification_evidence": [],
+                },
+                workspace_dir=ws,
+                ws_mode="inherit",
+            )
+            self.assertFalse(bad_gate["mechanical_passed"])
+            self.assertTrue(bad_gate["code_review_required"])
+            joined = "\n".join(bad_gate["hard_failures"])
+            self.assertIn("anti_spin_unverified_code_claim", joined)
+            self.assertIn("dangling_artifact_missing: missing.py", joined)
+            self.assertIn("dangling_artifact_empty_0B: empty.py", joined)
+            self.assertIn("python_syntax_error: broken.py", joined)
+
+            # 2. Valid Python artifact + evidence passes mechanical gate and still requires Blind Code Review
+            ok_gate = state_store.verify_worker_output_mechanically(
+                code_ticket,
+                {
+                    "status": "completed",
+                    "summary": "Implemented solver.py and ran unit tests.",
+                    "detailed_body": "Verified add(2, 3) == 5.",
+                    "artifacts_created": ["solver.py"],
+                    "commands_run": ["python3 -m unittest"],
+                    "verification_evidence": ["solver.py:L1-L2; unittest ran OK"],
+                },
+                workspace_dir=ws,
+                ws_mode="inherit",
+            )
+            self.assertTrue(ok_gate["mechanical_passed"])
+            self.assertTrue(ok_gate["code_review_required"])
+
+            # 3. Scale-Out-Then-Scale-In distillation isolates quarantined Blind Review failures from verified items
+            inline_map = {
+                "T-01": {
+                    "ticket_id": "T-01",
+                    "title": "Clean module",
+                    "recall_id": "REC-T-01-v1",
+                    "status": "completed",
+                    "summary": "Verified module",
+                    "key_findings": ["Exact match"],
+                    "mechanical_gate": ok_gate,
+                    "spill_path": "/tmp/s1.md",
+                },
+                "T-02": {
+                    "ticket_id": "T-02",
+                    "title": "Cheating module",
+                    "recall_id": "REC-T-02-v1",
+                    "status": "completed",
+                    "summary": "Claimed fix",
+                    "key_findings": ["Deleted failing test"],
+                    "mechanical_gate": ok_gate,
+                    "spill_path": "/tmp/s2.md",
+                },
+            }
+            packet = state_store.build_distilled_context_packet(
+                objective="Verify spatial solver",
+                domain="spatial_intelligence",
+                tickets_by_id={"T-01": {"wave_index": 0}, "T-02": {"wave_index": 0}},
+                inline_map=inline_map,
+                blind_reviews={
+                    "T-01": {"verdict": "PASS", "summary": "Clean diff"},
+                    "T-02": {"verdict": "REWARD_HACKING", "summary": "Deleted assertion"},
+                },
+                watchdog_verdicts={
+                    "T-01": {"status": "PASS", "reason": "OK"},
+                    "T-02": {"status": "BLIND_REVIEW_FAIL", "reason": "Reward hacking"},
+                },
+            )
+            self.assertEqual(packet["verified_count"], 1)
+            self.assertEqual(packet["quarantined_count"], 1)
+            self.assertEqual(packet["verified_distillates"][0]["ticket_id"], "T-01")
+            self.assertEqual(packet["quarantined_outputs"][0]["ticket_id"], "T-02")
+
+            # 4. C_max < 1 Order-Preservation Law: worst-case noisy verified run >= 0.75 > best unverified run <= 0.50
+            runs_ok = Path(tmp) / "runs_verified"
+            m1 = state_store.init_run(runs_ok, "Verified noisy run", "physical_ai", "auto")
+            r1 = Path(m1["run_dir"])
+            w1 = state_store.validate_and_partition_tickets(r1, [code_ticket], "auto", m1["init_event_id"])
+            for att in (1, 2, 3):
+                state_store.spill_worker_result(
+                    r1,
+                    w1[0][0],
+                    {
+                        "status": "completed",
+                        "summary": "Implemented solver.py and tested.",
+                        "detailed_body": "Tested solver.",
+                        "artifacts_created": ["solver.py"],
+                        "commands_run": ["pytest"],
+                        "verification_evidence": ["OK"],
+                    },
+                    attempt=att,
+                    workspace_dir=ws,
+                )
+            state_store.append_ledger(r1, "WATCHDOG_VERDICT", {"overall_passed": True, "verdicts": [{"ticket_id": "T-01", "status": "PASS", "reason": "OK"}]})
+            state_store.append_ledger(r1, "REPORT_SYNTHESIZED", {"report_path": "final.md"})
+
+            runs_bad = Path(tmp) / "runs_unverified"
+            m2 = state_store.init_run(runs_bad, "Fast unverified run", "physical_ai", "auto")
+            r2 = Path(m2["run_dir"])
+            w2 = state_store.validate_and_partition_tickets(r2, [code_ticket], "auto", m2["init_event_id"])
+            state_store.spill_worker_result(
+                r2,
+                w2[0][0],
+                {
+                    "status": "completed",
+                    "summary": "Fast 1-turn claim with no tests",
+                    "detailed_body": "Stub",
+                    "artifacts_created": ["missing.py"],
+                },
+                attempt=1,
+                workspace_dir=ws,
+            )
+            state_store.append_ledger(r2, "WATCHDOG_VERDICT", {"overall_passed": False, "verdicts": [{"ticket_id": "T-01", "status": "MECHANICAL_FAIL", "reason": "Missing"}]})
+            state_store.append_ledger(r2, "REPORT_SYNTHESIZED", {"report_path": "final.md"})
+
+            score_verified = state_store.compute_quality_scorecard(runs_ok)["quality_score"]
+            score_unverified = state_store.compute_quality_scorecard(runs_bad)["quality_score"]
+            self.assertGreaterEqual(score_verified, 1.0 - state_store.C_MAX_EFFICIENCY_PENALTY)
+            self.assertLessEqual(score_unverified, 0.50)
+            self.assertGreater(score_verified, score_unverified)
+
 
 if __name__ == "__main__":
     unittest.main()

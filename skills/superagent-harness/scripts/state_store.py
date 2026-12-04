@@ -8,6 +8,7 @@ inside both Antigravity `run_workflow` scripts and standalone CLI invocations.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -36,6 +37,19 @@ VALID_DOMAINS = (
     "spatial_intelligence",
     "mllm",
     "general_research",
+)
+
+# Joint-Penalty Law: efficiency/turn/conciseness penalty is strictly bounded by C_MAX < 1.0
+# so any verified-correct run (>= 1.0 - C_MAX = 0.75) strictly outranks any unverified/faulty run (<= 0.50).
+C_MAX_EFFICIENCY_PENALTY = 0.25
+
+CODE_EXTENSIONS = {
+    ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".tsx", ".jsx",
+    ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".rs", ".go", ".java",
+}
+
+STUB_PLACEHOLDER_PATTERNS = (
+    r"^\s*(todo|tbd|placeholder|fixme|coming soon)\s*$",
 )
 
 INJECTION_OR_DANGEROUS_PATTERNS = (
@@ -345,14 +359,100 @@ def check_metric_grounding(
     return warnings
 
 
+def is_code_review_required(ticket: dict[str, Any], result: dict[str, Any]) -> bool:
+    """Return True if this ticket modifies code or executes code/data experiments (Mill's Law)."""
+    if ticket.get("task_kind") in ("code_experiment", "data_pipeline"):
+        return True
+    if not ticket.get("mandate", {}).get("read_only", True):
+        return True
+    for art in result.get("artifacts_created") or []:
+        if Path(str(art)).suffix.lower() in CODE_EXTENSIONS:
+            return True
+    return False
+
+
+def verify_worker_output_mechanically(
+    ticket: dict[str, Any],
+    result: dict[str, Any],
+    workspace_dir: str | Path | None = None,
+    ws_mode: str = "inherit",
+) -> dict[str, Any]:
+    """Deterministic Mechanical Hard Gate (Mill's Law): catches empty spin, dangling files, and syntax errors."""
+    hard_failures: list[str] = []
+    verified_artifacts: list[str] = []
+    status = str(result.get("status") or "completed").strip()
+    summary = str(result.get("summary") or "").strip()
+    detailed_body = str(result.get("detailed_body") or "").strip()
+    artifacts = [str(x).strip() for x in (result.get("artifacts_created") or []) if str(x).strip()]
+    commands = [str(x).strip() for x in (result.get("commands_run") or []) if str(x).strip()]
+    evidence = [str(x).strip() for x in (result.get("verification_evidence") or []) if str(x).strip()]
+    metrics = [m for m in (result.get("metrics") or []) if isinstance(m, dict)]
+
+    code_review_req = is_code_review_required(ticket, result)
+
+    # 1. Anti-spin / non-empty deliverable check on completed claims
+    if status == "completed":
+        if len(summary) + len(detailed_body) < 20:
+            hard_failures.append("anti_spin_empty_output: completed ticket has <20 chars across summary and detailed_body")
+        for pat in STUB_PLACEHOLDER_PATTERNS:
+            if re.match(pat, summary, flags=re.IGNORECASE) or re.match(pat, detailed_body, flags=re.IGNORECASE):
+                hard_failures.append("anti_spin_stub_placeholder: summary or detailed_body is a stub placeholder")
+        if code_review_req and not evidence and not commands:
+            hard_failures.append("anti_spin_unverified_code_claim: code ticket completed with zero verification_evidence and zero commands_run")
+
+    # 2. Anti-dangling file & syntax check
+    ws_path = Path(workspace_dir).expanduser().resolve() if workspace_dir else None
+    if ws_mode == "branch" and artifacts:
+        # Branch clone files live in isolated branch workspace; require verifiable diff/code block in spill body
+        if not any(marker in detailed_body for marker in ("diff --git", "@@", "```")):
+            hard_failures.append("branch_worker_missing_verifiable_diff_or_code_in_detailed_body")
+    elif ws_mode == "inherit":
+        for art in artifacts:
+            p = Path(art).expanduser()
+            if not p.is_absolute():
+                if ws_path is not None:
+                    p = (ws_path / p).resolve()
+                else:
+                    continue
+            if not p.exists():
+                hard_failures.append(f"dangling_artifact_missing: {art}")
+                continue
+            if p.is_file() and p.stat().st_size == 0:
+                hard_failures.append(f"dangling_artifact_empty_0B: {art}")
+                continue
+            verified_artifacts.append(str(p))
+            if p.is_file() and p.suffix.lower() == ".py":
+                try:
+                    src = p.read_text(encoding="utf-8")
+                    compile(src, str(p), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+                except SyntaxError as exc:
+                    hard_failures.append(f"python_syntax_error: {art} (line {exc.lineno}: {exc.msg})")
+
+    # 3. Read-only mandate violation check
+    if ticket.get("mandate", {}).get("read_only", True) and artifacts:
+        hard_failures.append(f"mandate_violation_readonly_created_artifacts: {artifacts[:5]}")
+
+    metric_warnings = check_metric_grounding(metrics, evidence, detailed_body)
+
+    return {
+        "mechanical_passed": len(hard_failures) == 0,
+        "code_review_required": code_review_req,
+        "hard_failures": hard_failures,
+        "metric_warnings": metric_warnings,
+        "verified_artifacts": verified_artifacts,
+    }
+
+
 def spill_worker_result(
     run_dir: str | Path,
     ticket: dict[str, Any],
     result: dict[str, Any],
     attempt: int = 1,
     parent_recall_ids: list[str] | None = None,
+    workspace_dir: str | Path | None = None,
+    ws_mode: str = "inherit",
 ) -> dict[str, Any]:
-    """Spill detailed worker output to disk and return a compact Inline Brief + recall_id."""
+    """Spill detailed worker output to disk, run Mechanical Hard Gate, and return Inline Brief + recall_id."""
     run_path = Path(run_dir)
     tid = ticket["ticket_id"]
     recall_id = f"REC-{tid}-v{attempt}"
@@ -366,7 +466,10 @@ def spill_worker_result(
     blockers = [str(x) for x in (result.get("blockers") or [])]
     metrics = [m for m in (result.get("metrics") or []) if isinstance(m, dict)]
 
-    metric_warnings = check_metric_grounding(metrics, evidence, detailed_body)
+    mech_gate = verify_worker_output_mechanically(
+        ticket, result, workspace_dir=workspace_dir, ws_mode=ws_mode
+    )
+    metric_warnings = mech_gate["metric_warnings"]
 
     spill_md = [
         f"# Spill Artifact `{recall_id}`",
@@ -374,7 +477,11 @@ def spill_worker_result(
         f"- **Ticket**: `{tid}` — {ticket.get('title', '')}",
         f"- **Attempt**: {attempt}",
         f"- **Mandate Hash**: `{ticket.get('mandate_hash', '')}`",
+        f"- **Mechanical Hard Gate**: `{'PASS' if mech_gate['mechanical_passed'] else 'FAIL'}` (code_review_required=`{mech_gate['code_review_required']}`)",
         f"- **Parent Recall IDs**: {', '.join(parent_recall_ids or []) or 'None'}",
+        "",
+        "## Mechanical Hard Gate Failures",
+        *([f"- {f}" for f in mech_gate["hard_failures"]] or ["- None"]),
         "",
         "## Summary",
         str(result.get("summary") or "").strip(),
@@ -417,19 +524,25 @@ def spill_worker_result(
     if len(summary_text) > 1000:
         summary_text = summary_text[:997] + "..."
 
+    eff_status = str(result.get("status") or "completed")
+    if not mech_gate["mechanical_passed"] and eff_status == "completed":
+        eff_status = "partial"
+
     inline_brief = {
         "recall_id": recall_id,
         "ticket_id": tid,
         "title": ticket.get("title", tid),
         "attempt": attempt,
-        "status": str(result.get("status") or "completed"),
+        "status": eff_status,
         "confidence": safe_float(result.get("confidence"), 0.0),
         "summary": summary_text,
         "key_findings": [x[:240] for x in key_findings[:6]],
         "metrics": metrics[:10],
         "metric_grounding_warnings": metric_warnings[:10],
+        "mechanical_gate": mech_gate,
         "verification_evidence": [x[:240] for x in evidence[:5]],
         "artifacts_created": artifacts[:10],
+        "commands_run": [x[:240] for x in commands[:8]],
         "blockers": blockers[:5],
         "spill_path": str(spill_path),
         "spill_bytes": spill_path.stat().st_size,
@@ -458,12 +571,85 @@ def spill_worker_result(
             "spill_path": str(spill_path),
             "spill_bytes": inline_brief["spill_bytes"],
             "status": inline_brief["status"],
+            "mechanical_passed": mech_gate["mechanical_passed"],
+            "code_review_required": mech_gate["code_review_required"],
             "metric_warnings": len(metric_warnings),
         },
         parent_ids=parents,
     )
     inline_brief["event_id"] = evt["event_id"]
     return inline_brief
+
+
+def build_distilled_context_packet(
+    objective: str,
+    domain: str,
+    tickets_by_id: dict[str, dict[str, Any]],
+    inline_map: dict[str, dict[str, Any]],
+    blind_reviews: dict[str, dict[str, Any]] | None = None,
+    watchdog_verdicts: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Scale-Out-Then-Scale-In: merge heterogeneous worker outputs into a prefix-aligned high-SNR packet.
+
+    Strictly separates verified distillates from unverified/quarantined outputs so failed or
+    unverified branches never pollute downstream synthesis.
+    """
+    blind_map = blind_reviews or {}
+    wd_map = watchdog_verdicts or {}
+    verified_items: list[dict[str, Any]] = []
+    quarantined_items: list[dict[str, Any]] = []
+
+    ordered_tids = sorted(
+        inline_map.keys(),
+        key=lambda tid: (int(tickets_by_id.get(tid, {}).get("wave_index", 0)), tid),
+    )
+
+    for tid in ordered_tids:
+        brief = inline_map[tid]
+        mech = brief.get("mechanical_gate") or {"mechanical_passed": True, "hard_failures": []}
+        brev = blind_map.get(tid)
+        wver = wd_map.get(tid)
+
+        reasons: list[str] = []
+        if brief.get("status") == "blocked":
+            reasons.append("worker_status=blocked")
+        if not mech.get("mechanical_passed", True):
+            reasons.extend(f"mechanical:{f}" for f in (mech.get("hard_failures") or []))
+        if brev and brev.get("verdict") != "PASS":
+            reasons.append(f"blind_code_review:{brev.get('verdict')}:{brev.get('summary', '')}")
+        if wver and wver.get("status") != "PASS":
+            reasons.append(f"watchdog:{wver.get('status')}:{wver.get('reason', '')}")
+
+        distillate = {
+            "ticket_id": tid,
+            "title": brief.get("title", tid),
+            "recall_id": brief.get("recall_id"),
+            "spill_path": brief.get("spill_path"),
+            "summary": brief.get("summary"),
+            "key_findings": brief.get("key_findings") or [],
+            "metrics": brief.get("metrics") or [],
+            "artifacts_created": brief.get("artifacts_created") or [],
+            "blind_review_verdict": brev.get("verdict") if brev else "N/A",
+            "watchdog_status": wver.get("status") if wver else "PENDING",
+        }
+        if reasons:
+            distillate["quarantine_reasons"] = reasons
+            quarantined_items.append(distillate)
+        else:
+            verified_items.append(distillate)
+
+    return {
+        "invariant_prefix": {
+            "objective": objective,
+            "domain": domain,
+            "domain_invariants": DOMAIN_INVARIANTS.get(domain, DOMAIN_INVARIANTS["general_research"]),
+            "laws": "Mill's Law (blind verification) | Joint-Penalty (C_max < 1) | Scale-Out-Then-Scale-In",
+        },
+        "verified_count": len(verified_items),
+        "quarantined_count": len(quarantined_items),
+        "verified_distillates": verified_items,
+        "quarantined_outputs": quarantined_items,
+    }
 
 
 def load_ledger(run_dir: str | Path) -> list[dict[str, Any]]:
@@ -661,7 +847,7 @@ def init_project_agents(
         raise FileExistsError(f"{agents_path} already exists (pass force=True / --force to overwrite).")
 
     invariants = DOMAIN_INVARIANTS[domain]
-    content = f"""# Project Super-Agent & First-Principles Defaults
+    content = f"""# Project Super-Agent, First-Principles & Core Laws
 
 ## Workflow Routing
 - Default orchestration: For multi-step research, codebase/paper audits, experiment design, or evaluation pipelines, use the `superagent-harness` skill (`run_workflow` -> `harness_wf.py`) instead of a single monolithic loop.
@@ -669,12 +855,12 @@ def init_project_agents(
 - Default `domain`: `{domain}`
 - Default `admission_mode`: `{admission_mode}` (switch to `auto` only when explicitly asked to edit code or run mutating experiments).
 
-## Thinking & Verification Protocol
-1. **First Principles**: Decompose problems into fundamental mathematical, physical, geometric, or systems axioms rather than surface analogies.
-2. **Domain Invariants ({domain})**: {invariants}
-3. **Fact vs. Inference Separation**: Strictly separate Observed Facts (`file:line`, stdout, exact metrics) from Derivations and Hypotheses.
-4. **Inversion & Falsification First**: Proactively hunt for silent failure modes (unit/frame mismatches, data/prompt leakage, numerical instability, confounding baselines) before accepting results.
-5. **Minimal Causal Baseline**: Verify the simplest causal baseline or reproduction before introducing complexity.
+## Thinking & Verification Laws
+1. **First Principles & Domain Invariants ({domain})**: Decompose problems into fundamental axioms rather than surface analogies. Verify: {invariants}
+2. **Fact vs. Inference Separation**: Strictly separate Observed Facts (`file:line`, stdout, exact metrics) from Derivations and Hypotheses.
+3. **Mill's Law (Anti-Cheating & Blind Review)**: Never let a Worker self-grade. Every code change or claim must pass deterministic mechanical gates (anti-spin, file/syntax/test checks, metric grounding) AND a context-isolated Blind Code Review checking raw diffs against claims.
+4. **Joint-Penalty & Order-Preservation Law ($C_{{\\max}} < 1$)**: Optimize single-turn reasoning depth and parallel batching over fragmented multi-turn thrashing; correctness strictly outranks conciseness/turn count ($C_{{\\max}} < 1$).
+5. **Scale-Out-Then-Scale-In**: Explore sub-problems under isolated Mandates, spill raw logs to disk, and merge only verified high-SNR distillates with aligned prefixes (quarantining unverified outputs).
 """
     agents_path.write_text(content, encoding="utf-8")
     if with_gitignore:
@@ -724,6 +910,12 @@ def compute_quality_scorecard(runs_root: str | Path) -> dict[str, Any]:
         )
         run_tickets = 0
         run_passed = None
+        run_final_passed = False
+        run_mech_failures = 0
+        run_blind_failures = 0
+        run_extra_attempts = 0
+        run_router_retries = 0
+        run_metric_warnings = 0
         has_report = False
 
         for ev in entries:
@@ -736,11 +928,17 @@ def compute_quality_scorecard(runs_root: str | Path) -> dict[str, Any]:
                 worker_failures += 1
                 pattern_counts[f"WORKER_FAILED: {str(data.get('error', 'unknown'))[:80]}"] += 1
             elif etype == "ROUTER_VALIDATION_RETRY":
+                run_router_retries += 1
                 pattern_counts[f"ROUTER_RETRY: {str(data.get('error', 'unknown'))[:80]}"] += 1
+            elif etype == "BLIND_CODE_REVIEW":
+                if data.get("verdict") != "PASS":
+                    run_blind_failures += 1
+                    pattern_counts[f"BLIND_REVIEW_{data.get('verdict')}: {str(data.get('summary', ''))[:80]}"] += 1
             elif etype == "WATCHDOG_VERDICT":
                 watchdog_audits += 1
                 passed = bool(data.get("overall_passed"))
                 run_passed = passed
+                run_final_passed = passed
                 if passed:
                     watchdog_first_passes += 1
                 for v in data.get("verdicts") or []:
@@ -748,18 +946,60 @@ def compute_quality_scorecard(runs_root: str | Path) -> dict[str, Any]:
                         pattern_counts[f"WATCHDOG_{v.get('status')}: {str(v.get('reason', ''))[:80]}"] += 1
             elif etype == "WATCHDOG_VERDICT_REPAIR":
                 repair_waves += 1
+                run_final_passed = bool(data.get("overall_passed"))
             elif etype == "REPORT_SYNTHESIZED":
                 has_report = True
                 completed_runs += 1
 
-        for inf in sorted((rdir / "inline").glob("*_v*.json")):
+        # Evaluate LATEST inline brief per ticket for final run verification status,
+        # while still counting total attempts & warnings across all versions for joint penalty.
+        version_files = sorted((rdir / "inline").glob("*_v*.json"))
+        latest_by_tid: dict[str, dict[str, Any]] = {}
+        for inf in version_files:
             brief = json.loads(inf.read_text(encoding="utf-8"))
-            if brief.get("status") == "blocked":
-                blocked_tickets += 1
+            tid_key = str(brief.get("ticket_id") or inf.stem)
+            if int(brief.get("attempt", 1)) > 1:
+                run_extra_attempts += 1
+            if int(brief.get("attempt", 1)) >= int(latest_by_tid.get(tid_key, {}).get("attempt", 0)):
+                latest_by_tid[tid_key] = brief
             warns = brief.get("metric_grounding_warnings") or []
             total_metric_warnings += len(warns)
+            run_metric_warnings += len(warns)
             for w in warns:
                 pattern_counts[f"METRIC_WARNING: {str(w)[:80]}"] += 1
+
+        run_blocked = 0
+        for brief in latest_by_tid.values():
+            if brief.get("status") == "blocked":
+                blocked_tickets += 1
+                run_blocked += 1
+            mech = brief.get("mechanical_gate") or {}
+            if not mech.get("mechanical_passed", True):
+                run_mech_failures += 1
+                for hf in mech.get("hard_failures") or []:
+                    pattern_counts[f"MECHANICAL_FAIL: {str(hf)[:80]}"] += 1
+
+        # Order-Preserving Per-Run Score (Joint-Penalty Law: C_max = 0.25 < 1.0):
+        # Verified runs ALWAYS score in [0.75, 1.00]; unverified/incomplete runs cap at <= 0.50.
+        is_verified_run = (
+            has_report
+            and run_final_passed
+            and run_blocked == 0
+            and run_mech_failures == 0
+        )
+        denom = max(1, run_tickets)
+        if is_verified_run:
+            joint_penalty = min(
+                C_MAX_EFFICIENCY_PENALTY,
+                0.08 * (run_extra_attempts / denom)
+                + 0.05 * run_router_retries
+                + 0.03 * (run_metric_warnings / denom),
+            )
+            run_score = round(1.0 - joint_penalty, 4)
+        else:
+            non_blk = ((denom - run_blocked) / denom) if run_tickets else 0.0
+            base = 0.50 if has_report else 0.20
+            run_score = round(max(0.0, base * non_blk - min(0.15, 0.05 * run_mech_failures)), 4)
 
         recent_runs.append(
             {
@@ -768,16 +1008,19 @@ def compute_quality_scorecard(runs_root: str | Path) -> dict[str, Any]:
                 "admission_mode": meta.get("admission_mode", "unknown"),
                 "tickets": run_tickets,
                 "watchdog_first_pass": run_passed,
+                "verified": is_verified_run,
+                "run_score": run_score,
                 "has_report": has_report,
             }
         )
 
-    completion_rate = (completed_runs / total_runs) if total_runs else 0.0
     first_pass_rate = (watchdog_first_passes / watchdog_audits) if watchdog_audits else 1.0
-    non_blocked_rate = ((total_tickets - blocked_tickets) / total_tickets) if total_tickets else 1.0
-    warning_penalty = min(0.3, total_metric_warnings * 0.02)
+    executed_scores = [r["run_score"] for r in recent_runs if r["admission_mode"] != "off"]
+    all_scores = [r["run_score"] for r in recent_runs]
     quality_score = round(
-        max(0.0, 0.4 * completion_rate + 0.35 * first_pass_rate + 0.25 * non_blocked_rate - warning_penalty),
+        (sum(executed_scores) / len(executed_scores))
+        if executed_scores
+        else ((sum(all_scores) / len(all_scores)) if all_scores else 0.0),
         4,
     )
 
