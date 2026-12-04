@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import fast_watch  # noqa: E402
+import hpc_pool  # noqa: E402
 import state_store  # noqa: E402
 
 
@@ -344,6 +345,62 @@ class StateStoreTests(unittest.TestCase):
             evo_ev = state_store.record_evolution_event(runs_root, "EVOLUTION_PROPOSED", {"quality_score": card["quality_score"]})
             self.assertTrue(evo_ev["event_id"].startswith("EVO-"))
             self.assertTrue((runs_root.parent / "evolution_ledger.jsonl").exists())
+
+    def test_hpc_pool_priority_execution_retry_stale_and_sbatch(self) -> None:
+        self.assertEqual(hpc_pool.detect_gpu_slots("0,1,2,3", 2), ["0,1", "2,3"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            out_marker = Path(tmp) / "order.txt"
+            hpc_pool.init_pool(pool)
+
+            # Enqueue lower priority (100) then higher priority (10); duplicate ID must raise
+            hpc_pool.enqueue_task(
+                pool,
+                [sys.executable, "-c", f"open({str(out_marker)!r}, 'a').write('low\\n')"],
+                task_id="t_low",
+                priority=100,
+            )
+            hpc_pool.enqueue_task(
+                pool,
+                [sys.executable, "-c", f"import os; open({str(out_marker)!r}, 'a').write('high:' + os.environ.get('CUDA_VISIBLE_DEVICES','') + '\\n')"],
+                task_id="t_high",
+                priority=10,
+            )
+            with self.assertRaises(FileExistsError):
+                hpc_pool.enqueue_task(pool, ["true"], task_id="t_high")
+
+            # Failing task with 1 retry -> lands in failed/ after 2 attempts
+            hpc_pool.enqueue_task(pool, [sys.executable, "-c", "import sys; sys.exit(3)"], task_id="t_fail", priority=200, max_retries=1)
+
+            res = hpc_pool.run_worker_pool(pool, gpu_ids="7", gpus_per_slot=1, idle_timeout_sec=0.1, poll_interval_sec=0.05)
+            self.assertEqual(res["stats"]["completed"], 2)
+            self.assertEqual(res["stats"]["failed"], 1)
+            self.assertEqual(out_marker.read_text(encoding="utf-8").splitlines(), ["high:7", "low"])
+
+            st = hpc_pool.pool_status(pool)
+            self.assertEqual(st["counts"], {"pending": 0, "running": 0, "done": 2, "failed": 1})
+
+            # Simulate stale running task from dead worker and recover it
+            hpc_pool.enqueue_task(pool, ["true"], task_id="t_orphan")
+            claimed = hpc_pool.claim_next_task(pool, "dead-worker", "0")
+            self.assertIsNotNone(claimed)
+            recovered = hpc_pool.requeue_stale_tasks(pool, stale_sec=10.0)
+            self.assertEqual(recovered, ["t_orphan"])
+
+            # Render sbatch and syntax-check with bash -n
+            sbatch_file = Path(tmp) / "pilot.sbatch"
+            hpc_pool.render_pilot_sbatch(
+                output_path=sbatch_file,
+                account="torch_pr_50_test",
+                pool_dir="/scratch/user/eval_pool",
+                workdir="/scratch/user/proj",
+                hpc_pool_script="/scratch/user/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py",
+                gpus=2,
+                gpus_per_slot=1,
+                auto_chain=True,
+            )
+            subprocess.run(["bash", "-n", str(sbatch_file)], check=True)
+            self.assertIn("#SBATCH --signal=B:USR1@300", sbatch_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

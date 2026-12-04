@@ -73,6 +73,24 @@ python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/sc
   ```
 - **Strict `PreToolUse` Mandate Gate**: `superagent-mandate-gate` in `hooks.json` is `"enabled": false` by default. Enabling it enforces `read_only` command & `write_file`/`edit_file` path prefix restrictions whenever `active_session.json` is active.
 
+## Compliant HPC Pilot-Job & GPU Worker Pool (`hpc_pool.py`)
+
+Eliminate repeated Slurm queue waits across continuous evaluation batches using a shared-filesystem Pilot-Job Worker Pool (`/scratch/...`) that consumes queued tasks back-to-back, slices multi-GPU allocations (`CUDA_VISIBLE_DEVICES`), catches `SIGUSR1`/`SIGTERM` pre-timeout signals, and **voluntarily releases GPUs** after `--idle-timeout-sec` when the queue is empty (never runs fake GPU load):
+
+```bash
+# 1. Initialize pool & generate sbatch script (inspect before submitting on cluster)
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py init --pool-dir /scratch/<user>/eval_pool
+python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py render-sbatch \
+  --output /scratch/<user>/eval_pool/pilot.sbatch --account <slurm_account> \
+  --pool-dir /scratch/<user>/eval_pool --workdir /scratch/<user>/project \
+  --hpc-pool-script /scratch/<user>/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py \
+  --gpus 2 --gpus-per-slot 1 --hours 12 --idle-timeout-sec 600 --auto-chain
+
+# 2. Push evaluation tasks anytime from login node (zero new sbatch queue wait!)
+python3 .../hpc_pool.py enqueue --pool-dir /scratch/<user>/eval_pool --task-id exp01_s0 --priority 10 -- python3 eval.py --shard 0
+python3 .../hpc_pool.py status --pool-dir /scratch/<user>/eval_pool
+```
+
 ## Quality-Driven Self-Evolution (`evolve_wf.py`)
 
 Measure Database (`.superagent/runs/*` ledger, Watchdog verdicts, metric grounding) and Codebase quality, and propose/verify regression-gated improvements:

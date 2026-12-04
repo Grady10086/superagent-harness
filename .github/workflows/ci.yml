@@ -16,7 +16,7 @@ jobs:
           python-version: "3.11"
       - name: Compile and AST-check Python scripts
         run: |
-          python3 -m py_compile skills/superagent-harness/scripts/state_store.py skills/superagent-harness/scripts/pretool_gate.py skills/superagent-harness/scripts/fast_watch.py skills/superagent-harness/scripts/test_harness.py
+          python3 -m py_compile skills/superagent-harness/scripts/state_store.py skills/superagent-harness/scripts/pretool_gate.py skills/superagent-harness/scripts/fast_watch.py skills/superagent-harness/scripts/hpc_pool.py skills/superagent-harness/scripts/test_harness.py
           python3 -c '
           import ast, pathlib
           for wf in ["harness_wf.py", "evolve_wf.py"]:
