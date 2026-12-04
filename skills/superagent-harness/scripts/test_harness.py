@@ -400,7 +400,42 @@ class StateStoreTests(unittest.TestCase):
                 auto_chain=True,
             )
             subprocess.run(["bash", "-n", str(sbatch_file)], check=True)
-            self.assertIn("#SBATCH --signal=B:USR1@300", sbatch_file.read_text(encoding="utf-8"))
+            self.assertIn("#SBATCH --signal=B:USR1@3600", sbatch_file.read_text(encoding="utf-8"))
+
+            # Verify ResidentServiceManager starts, yields on --exclusive-gpu, restarts, and stops cleanly
+            pool_svc = Path(tmp) / "pool_svc"
+            hpc_pool.init_pool(pool_svc)
+            svc_script = f"{sys.executable} -c 'import time; time.sleep(60)' --port {{port}}"
+            env_log = Path(tmp) / "svc_env.txt"
+            hpc_pool.enqueue_task(
+                pool_svc,
+                [sys.executable, "-c", f"import os; open({str(env_log)!r}, 'a').write('url=' + os.environ.get('EVAL_SERVICE_URL','') + '\\n')"],
+                task_id="t_use_svc",
+                priority=10,
+                exclusive_gpu=False,
+            )
+            hpc_pool.enqueue_task(
+                pool_svc,
+                [sys.executable, "-c", f"import os; open({str(env_log)!r}, 'a').write('excl=' + os.environ.get('EVAL_SERVICE_URL','none') + '\\n')"],
+                task_id="t_excl",
+                priority=20,
+                exclusive_gpu=True,
+            )
+            res_svc = hpc_pool.run_worker_pool(
+                pool_svc,
+                idle_timeout_sec=0.1,
+                poll_interval_sec=0.05,
+                service_cmd=svc_script,
+                service_port_base=19123,
+            )
+            self.assertEqual(res_svc["stats"]["completed"], 2)
+            self.assertEqual(
+                env_log.read_text(encoding="utf-8").splitlines(),
+                ["url=http://127.0.0.1:19123", "excl=none"],
+            )
+            ledger_text = (pool_svc / "pool_ledger.jsonl").read_text(encoding="utf-8")
+            self.assertIn("SERVICE_STARTED", ledger_text)
+            self.assertIn("yield_for_exclusive_task:t_excl", ledger_text)
 
             # Verify --keep-alive (idle_timeout_sec=0) stays alive on empty queue until DRAIN sentinel is set
             keep_sbatch = Path(tmp) / "pilot_keep.sbatch"

@@ -1,6 +1,6 @@
 {
   "name": "superagent-harness",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "entry": "scripts/harness_wf.py",
   "description": "DeepSeek-inspired Super-Agent Research Harness for Physical AI, Spatial Intelligence, and Multimodal LLM workflows.",
   "argsSchema": {

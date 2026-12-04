@@ -88,6 +88,7 @@ def enqueue_task(
     workdir: str | None = None,
     priority: int = 100,
     max_retries: int = 1,
+    exclusive_gpu: bool = False,
     env_overrides: dict[str, str] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -119,6 +120,7 @@ def enqueue_task(
         "protocol_hash": cmd_hash,
         "attempt": 0,
         "max_retries": max(0, min(int(max_retries), 5)),
+        "exclusive_gpu": bool(exclusive_gpu),
         "enqueued_at": utc_now_iso(),
         "metadata": metadata or {},
     }
@@ -219,6 +221,70 @@ def maybe_submit_chain_job(root: Path, chain_sbatch: str | None, keep_alive: boo
     return next_job if proc.returncode == 0 else None
 
 
+class ResidentServiceManager:
+    """Manages an optional legitimate resident inference server (e.g. vLLM/SGLang) per worker slot.
+
+    Supports yielding GPU memory on demand for `exclusive_gpu=True` tasks and restarting
+    cleanly for service-backed evaluation tasks. Never sends synthetic/fake GPU burn traffic.
+    """
+
+    def __init__(self, root: Path, worker_id: str, gpu_csv: str, service_cmd: str | None, port: int) -> None:
+        self.root = root
+        self.worker_id = worker_id
+        self.gpu_csv = gpu_csv
+        self.service_cmd = (service_cmd or "").strip()
+        self.port = port
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._fout: Any = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.service_cmd)
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def ensure_running(self) -> None:
+        if not self.configured or self.is_alive():
+            return
+        formatted = self.service_cmd.replace("{port}", str(self.port))
+        argv = shlex.split(formatted)
+        env = dict(os.environ)
+        if self.gpu_csv != "":
+            env["CUDA_VISIBLE_DEVICES"] = self.gpu_csv
+        env["EVAL_SERVICE_PORT"] = str(self.port)
+        log_path = self.root / "logs" / f"service_{self.worker_id}_{self.port}.log"
+        self._fout = log_path.open("a", encoding="utf-8")
+        self.proc = subprocess.Popen(argv, env=env, stdout=self._fout, stderr=subprocess.STDOUT)
+        append_pool_ledger(
+            self.root,
+            "SERVICE_STARTED",
+            {"worker_id": self.worker_id, "port": self.port, "pid": self.proc.pid, "gpu_ids": self.gpu_csv},
+        )
+
+    def stop(self, reason: str = "shutdown") -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            pid = self.proc.pid
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            append_pool_ledger(
+                self.root,
+                "SERVICE_STOPPED",
+                {"worker_id": self.worker_id, "port": self.port, "pid": pid, "reason": reason},
+            )
+        self.proc = None
+        if self._fout is not None:
+            try:
+                self._fout.close()
+            except Exception:
+                pass
+            self._fout = None
+
+
 def run_single_slot_worker(
     pool_dir: str | Path,
     worker_id: str,
@@ -228,6 +294,8 @@ def run_single_slot_worker(
     heartbeat_interval_sec: float = 20.0,
     max_tasks: int = 0,
     chain_sbatch: str | None = None,
+    service_cmd: str | None = None,
+    service_port: int = 18000,
 ) -> dict[str, int]:
     """Run one worker slot loop until idle_timeout_sec, drain signal, or max_tasks."""
     root = init_pool(pool_dir)
@@ -253,8 +321,11 @@ def run_single_slot_worker(
     failed = 0
     requeued = 0
 
+    service_mgr = ResidentServiceManager(root, worker_id, gpu_csv, service_cmd, service_port)
     write_heartbeat(root, worker_id, gpu_csv, "idle", None)
     try:
+        if service_mgr.configured:
+            service_mgr.ensure_running()
         while not draining:
             if (root / "DRAIN").exists():
                 append_pool_ledger(root, "WORKER_DRAIN_EXIT", {"worker_id": worker_id})
@@ -283,6 +354,10 @@ def run_single_slot_worker(
             running_path, task = claimed
             tid = task["task_id"]
             attempt = task["attempt"]
+            if task.get("exclusive_gpu"):
+                service_mgr.stop(reason=f"yield_for_exclusive_task:{tid}")
+            elif service_mgr.configured:
+                service_mgr.ensure_running()
             write_heartbeat(root, worker_id, gpu_csv, "running", tid)
 
             log_out = root / "logs" / f"{tid}_v{attempt}.out"
@@ -290,6 +365,9 @@ def run_single_slot_worker(
             env = dict(os.environ)
             if gpu_csv != "":
                 env["CUDA_VISIBLE_DEVICES"] = gpu_csv
+            if service_mgr.configured and not task.get("exclusive_gpu"):
+                env["EVAL_SERVICE_PORT"] = str(service_port)
+                env["EVAL_SERVICE_URL"] = f"http://127.0.0.1:{service_port}"
             for k, v in (task.get("env_overrides") or {}).items():
                 env[str(k)] = str(v)
 
@@ -352,11 +430,14 @@ def run_single_slot_worker(
                 failed += 1
                 append_pool_ledger(root, "TASK_FAILED", {"task_id": tid, "returncode": rc, "worker_id": worker_id})
 
+            if task.get("exclusive_gpu") and service_mgr.configured and not draining:
+                service_mgr.ensure_running()
             idle_since = time.monotonic()
 
         if draining:
             maybe_submit_chain_job(root, chain_sbatch, keep_alive=(idle_timeout_sec <= 0))
     finally:
+        service_mgr.stop(reason="worker_exit")
         write_heartbeat(root, worker_id, gpu_csv, "stopped", None)
 
     return {"completed": completed, "failed": failed, "requeued": requeued}
@@ -388,6 +469,8 @@ def run_worker_pool(
     poll_interval_sec: float = 5.0,
     max_tasks: int = 0,
     chain_sbatch: str | None = None,
+    service_cmd: str | None = None,
+    service_port_base: int = 18000,
 ) -> dict[str, Any]:
     gpu_slices = detect_gpu_slots(gpu_ids, gpus_per_slot)
     if slots is not None and slots > 0:
@@ -406,6 +489,8 @@ def run_worker_pool(
             poll_interval_sec=poll_interval_sec,
             max_tasks=max_tasks,
             chain_sbatch=chain_sbatch,
+            service_cmd=service_cmd,
+            service_port=service_port_base,
         )
         return {"slots": 1, "stats": stats}
 
@@ -419,6 +504,8 @@ def run_worker_pool(
             "poll_interval_sec": poll_interval_sec,
             "max_tasks": max_tasks,
             "chain_sbatch": chain_sbatch if idx == 0 else None,
+            "service_cmd": service_cmd,
+            "service_port": service_port_base + idx,
         }
         p = multiprocessing.Process(target=_slot_entry, args=(kw,))
         p.start()
@@ -494,6 +581,9 @@ def render_pilot_sbatch(
     gpus_per_slot: int = 1,
     idle_timeout_sec: int = 600,
     keep_alive: bool = False,
+    signal_lead_sec: int = 3600,
+    service_cmd: str | None = None,
+    service_port_base: int = 18000,
     constraint: str | None = None,
     auto_chain: bool = False,
 ) -> Path:
@@ -508,6 +598,7 @@ def render_pilot_sbatch(
     days, rem_hours = divmod(max(1, int(hours)), 24)
     wall = f"{days}-{rem_hours:02d}:00:00"
     out_file = Path(output_path).expanduser().resolve()
+    lead = max(60, int(signal_lead_sec))
 
     lines = [
         "#!/usr/bin/env bash",
@@ -519,7 +610,7 @@ def render_pilot_sbatch(
         f"#SBATCH --mem={int(mem_gb)}G",
         f"#SBATCH --time={wall}",
         f"#SBATCH --gres=gpu:{int(gpus)}",
-        "#SBATCH --signal=B:USR1@300",
+        f"#SBATCH --signal=B:USR1@{lead}",
         "#SBATCH --output=%x-%j.out",
         "#SBATCH --error=%x-%j.err",
     ]
@@ -528,6 +619,11 @@ def render_pilot_sbatch(
 
     eff_idle = 0 if keep_alive else int(idle_timeout_sec)
     chain_arg = f" --chain-sbatch {shlex.quote(str(out_file))}" if auto_chain else ""
+    svc_arg = (
+        f" --service-cmd {shlex.quote(service_cmd)} --service-port-base {int(service_port_base)}"
+        if service_cmd
+        else ""
+    )
     lines.extend(
         [
             "",
@@ -540,7 +636,7 @@ def render_pilot_sbatch(
                 f"--pool-dir {shlex.quote(pool_dir)} "
                 f"--gpus-per-slot {int(gpus_per_slot)} "
                 f"--idle-timeout-sec {eff_idle}"
-                f"{chain_arg}"
+                f"{chain_arg}{svc_arg}"
             ),
             "",
         ]
@@ -563,11 +659,12 @@ def main() -> None:
     p_enq.add_argument("--workdir")
     p_enq.add_argument("--priority", type=int, default=100)
     p_enq.add_argument("--max-retries", type=int, default=1)
+    p_enq.add_argument("--exclusive-gpu", action="store_true", help="Temporarily stop resident service (vLLM/SGLang) so this task gets full GPU VRAM")
     p_enq.add_argument("command", nargs=argparse.REMAINDER)
 
     p_batch = sub.add_parser("enqueue-jsonl")
     p_batch.add_argument("--pool-dir", required=True)
-    p_batch.add_argument("--manifest", required=True, help="JSONL file with {task_id, command, workdir?, priority?}")
+    p_batch.add_argument("--manifest", required=True, help="JSONL file with {task_id, command, workdir?, priority?, exclusive_gpu?}")
 
     p_wrk = sub.add_parser("worker")
     p_wrk.add_argument("--pool-dir", required=True)
@@ -579,6 +676,8 @@ def main() -> None:
     p_wrk.add_argument("--poll-interval-sec", type=float, default=5.0)
     p_wrk.add_argument("--max-tasks", type=int, default=0)
     p_wrk.add_argument("--chain-sbatch", help="Optional path to sbatch script to chain on walltime drain")
+    p_wrk.add_argument("--service-cmd", help="Optional resident inference server command (e.g. 'vllm serve Model --port {port}')")
+    p_wrk.add_argument("--service-port-base", type=int, default=18000)
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--pool-dir", required=True)
@@ -607,6 +706,9 @@ def main() -> None:
     p_ren.add_argument("--gpus-per-slot", type=int, default=1)
     p_ren.add_argument("--idle-timeout-sec", type=int, default=600)
     p_ren.add_argument("--keep-alive", action="store_true", help="Set idle-timeout-sec=0 so workers stay online across empty-queue gaps")
+    p_ren.add_argument("--signal-lead-sec", type=int, default=3600, help="Seconds before walltime to send SIGUSR1 for early chaining (default 3600 = 1h)")
+    p_ren.add_argument("--service-cmd", help="Optional resident inference server command with '{port}' placeholder")
+    p_ren.add_argument("--service-port-base", type=int, default=18000)
     p_ren.add_argument("--constraint")
     p_ren.add_argument("--auto-chain", action="store_true")
 
@@ -615,7 +717,15 @@ def main() -> None:
         print(json.dumps({"pool_dir": str(init_pool(args.pool_dir))}, indent=2))
     elif args.cmd == "enqueue":
         cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
-        rec = enqueue_task(args.pool_dir, cmd, task_id=args.task_id, workdir=args.workdir, priority=args.priority, max_retries=args.max_retries)
+        rec = enqueue_task(
+            args.pool_dir,
+            cmd,
+            task_id=args.task_id,
+            workdir=args.workdir,
+            priority=args.priority,
+            max_retries=args.max_retries,
+            exclusive_gpu=args.exclusive_gpu,
+        )
         print(json.dumps(rec, indent=2, ensure_ascii=False))
     elif args.cmd == "enqueue-jsonl":
         added = []
@@ -630,6 +740,7 @@ def main() -> None:
                 workdir=item.get("workdir"),
                 priority=item.get("priority", 100),
                 max_retries=item.get("max_retries", 1),
+                exclusive_gpu=bool(item.get("exclusive_gpu", False)),
                 env_overrides=item.get("env_overrides"),
                 metadata=item.get("metadata"),
             )
@@ -646,6 +757,8 @@ def main() -> None:
             poll_interval_sec=args.poll_interval_sec,
             max_tasks=args.max_tasks,
             chain_sbatch=args.chain_sbatch,
+            service_cmd=args.service_cmd,
+            service_port_base=args.service_port_base,
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "status":
@@ -674,6 +787,9 @@ def main() -> None:
             gpus_per_slot=args.gpus_per_slot,
             idle_timeout_sec=args.idle_timeout_sec,
             keep_alive=args.keep_alive,
+            signal_lead_sec=args.signal_lead_sec,
+            service_cmd=args.service_cmd,
+            service_port_base=args.service_port_base,
             constraint=args.constraint,
             auto_chain=args.auto_chain,
         )
