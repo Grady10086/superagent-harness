@@ -178,12 +178,24 @@ def write_heartbeat(root: Path, worker_id: str, gpu_csv: str, status: str, curre
     os.replace(tmp, hb_path)
 
 
-def maybe_submit_chain_job(root: Path, chain_sbatch: str | None) -> str | None:
-    """Submit a single successor sbatch job ONLY if pending tasks remain on drain."""
-    if not chain_sbatch:
+def set_drain_flag(pool_dir: str | Path, drain: bool) -> Path:
+    root = init_pool(pool_dir)
+    flag = root / "DRAIN"
+    if drain:
+        flag.write_text(utc_now_iso() + "\n", encoding="utf-8")
+        append_pool_ledger(root, "POOL_DRAIN_REQUESTED", {})
+    elif flag.exists():
+        flag.unlink()
+        append_pool_ledger(root, "POOL_RESUMED", {})
+    return flag
+
+
+def maybe_submit_chain_job(root: Path, chain_sbatch: str | None, keep_alive: bool = False) -> str | None:
+    """Submit a single successor sbatch job on walltime drain (unless DRAIN flag is set)."""
+    if not chain_sbatch or (root / "DRAIN").exists():
         return None
     pending_files = [p for p in (root / "pending").glob("*.json") if not p.name.startswith(".")]
-    if not pending_files:
+    if not pending_files and not keep_alive:
         return None
 
     job_id = os.environ.get("SLURM_JOB_ID") or f"local-{os.getpid()}"
@@ -244,20 +256,28 @@ def run_single_slot_worker(
     write_heartbeat(root, worker_id, gpu_csv, "idle", None)
     try:
         while not draining:
+            if (root / "DRAIN").exists():
+                append_pool_ledger(root, "WORKER_DRAIN_EXIT", {"worker_id": worker_id})
+                break
             if max_tasks > 0 and (completed + failed) >= max_tasks:
                 break
 
             claimed = claim_next_task(root, worker_id, gpu_csv)
             if claimed is None:
                 write_heartbeat(root, worker_id, gpu_csv, "idle", None)
-                if (time.monotonic() - idle_since) >= idle_timeout_sec:
+                if idle_timeout_sec > 0 and (time.monotonic() - idle_since) >= idle_timeout_sec:
                     append_pool_ledger(
                         root,
                         "WORKER_IDLE_RELEASE",
                         {"worker_id": worker_id, "idle_timeout_sec": idle_timeout_sec},
                     )
                     break
-                time.sleep(min(poll_interval_sec, max(0.05, idle_timeout_sec - (time.monotonic() - idle_since))))
+                sleep_dur = (
+                    min(poll_interval_sec, max(0.05, idle_timeout_sec - (time.monotonic() - idle_since)))
+                    if idle_timeout_sec > 0
+                    else poll_interval_sec
+                )
+                time.sleep(sleep_dur)
                 continue
 
             running_path, task = claimed
@@ -335,7 +355,7 @@ def run_single_slot_worker(
             idle_since = time.monotonic()
 
         if draining:
-            maybe_submit_chain_job(root, chain_sbatch)
+            maybe_submit_chain_job(root, chain_sbatch, keep_alive=(idle_timeout_sec <= 0))
     finally:
         write_heartbeat(root, worker_id, gpu_csv, "stopped", None)
 
@@ -452,7 +472,12 @@ def pool_status(pool_dir: str | Path) -> dict[str, Any]:
             w = json.loads(wf.read_text(encoding="utf-8"))
             if w.get("status") != "stopped":
                 active_workers.append(w)
-    return {"pool_dir": str(root), "counts": counts, "active_workers": active_workers}
+    return {
+        "pool_dir": str(root),
+        "draining": (root / "DRAIN").exists(),
+        "counts": counts,
+        "active_workers": active_workers,
+    }
 
 
 def render_pilot_sbatch(
@@ -468,6 +493,7 @@ def render_pilot_sbatch(
     gpus: int = 1,
     gpus_per_slot: int = 1,
     idle_timeout_sec: int = 600,
+    keep_alive: bool = False,
     constraint: str | None = None,
     auto_chain: bool = False,
 ) -> Path:
@@ -500,6 +526,7 @@ def render_pilot_sbatch(
     if constraint:
         lines.append(f"#SBATCH --constraint={constraint}")
 
+    eff_idle = 0 if keep_alive else int(idle_timeout_sec)
     chain_arg = f" --chain-sbatch {shlex.quote(str(out_file))}" if auto_chain else ""
     lines.extend(
         [
@@ -512,7 +539,7 @@ def render_pilot_sbatch(
                 f"exec python3 {shlex.quote(hpc_pool_script)} worker "
                 f"--pool-dir {shlex.quote(pool_dir)} "
                 f"--gpus-per-slot {int(gpus_per_slot)} "
-                f"--idle-timeout-sec {int(idle_timeout_sec)}"
+                f"--idle-timeout-sec {eff_idle}"
                 f"{chain_arg}"
             ),
             "",
@@ -547,13 +574,20 @@ def main() -> None:
     p_wrk.add_argument("--gpu-ids", help="Comma-separated GPU IDs (defaults to $CUDA_VISIBLE_DEVICES)")
     p_wrk.add_argument("--gpus-per-slot", type=int, default=1)
     p_wrk.add_argument("--slots", type=int)
-    p_wrk.add_argument("--idle-timeout-sec", type=float, default=600.0)
+    p_wrk.add_argument("--idle-timeout-sec", type=float, default=600.0, help="Seconds before idle exit (0 = keep alive)")
+    p_wrk.add_argument("--keep-alive", action="store_true", help="Stay online across empty-queue gaps until walltime or drain")
     p_wrk.add_argument("--poll-interval-sec", type=float, default=5.0)
     p_wrk.add_argument("--max-tasks", type=int, default=0)
-    p_wrk.add_argument("--chain-sbatch", help="Optional path to sbatch script to chain ONLY if pending/ is non-empty on walltime drain")
+    p_wrk.add_argument("--chain-sbatch", help="Optional path to sbatch script to chain on walltime drain")
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--pool-dir", required=True)
+
+    p_dr = sub.add_parser("drain")
+    p_dr.add_argument("--pool-dir", required=True)
+
+    p_res = sub.add_parser("resume")
+    p_res.add_argument("--pool-dir", required=True)
 
     p_rec = sub.add_parser("requeue-stale")
     p_rec.add_argument("--pool-dir", required=True)
@@ -572,6 +606,7 @@ def main() -> None:
     p_ren.add_argument("--gpus", type=int, default=1)
     p_ren.add_argument("--gpus-per-slot", type=int, default=1)
     p_ren.add_argument("--idle-timeout-sec", type=int, default=600)
+    p_ren.add_argument("--keep-alive", action="store_true", help="Set idle-timeout-sec=0 so workers stay online across empty-queue gaps")
     p_ren.add_argument("--constraint")
     p_ren.add_argument("--auto-chain", action="store_true")
 
@@ -601,12 +636,13 @@ def main() -> None:
             added.append(rec["task_id"])
         print(json.dumps({"enqueued_count": len(added), "task_ids": added}, indent=2))
     elif args.cmd == "worker":
+        eff_idle = 0.0 if args.keep_alive else args.idle_timeout_sec
         res = run_worker_pool(
             pool_dir=args.pool_dir,
             gpu_ids=args.gpu_ids,
             gpus_per_slot=args.gpus_per_slot,
             slots=args.slots,
-            idle_timeout_sec=args.idle_timeout_sec,
+            idle_timeout_sec=eff_idle,
             poll_interval_sec=args.poll_interval_sec,
             max_tasks=args.max_tasks,
             chain_sbatch=args.chain_sbatch,
@@ -614,6 +650,12 @@ def main() -> None:
         print(json.dumps(res, indent=2))
     elif args.cmd == "status":
         print(json.dumps(pool_status(args.pool_dir), indent=2, ensure_ascii=False))
+    elif args.cmd == "drain":
+        f = set_drain_flag(args.pool_dir, True)
+        print(json.dumps({"draining": True, "flag": str(f)}, indent=2))
+    elif args.cmd == "resume":
+        f = set_drain_flag(args.pool_dir, False)
+        print(json.dumps({"draining": False, "flag": str(f)}, indent=2))
     elif args.cmd == "requeue-stale":
         rec_ids = requeue_stale_tasks(args.pool_dir, stale_sec=args.stale_sec)
         print(json.dumps({"recovered_tasks": rec_ids}, indent=2))
@@ -631,6 +673,7 @@ def main() -> None:
             gpus=args.gpus,
             gpus_per_slot=args.gpus_per_slot,
             idle_timeout_sec=args.idle_timeout_sec,
+            keep_alive=args.keep_alive,
             constraint=args.constraint,
             auto_chain=args.auto_chain,
         )

@@ -2,7 +2,7 @@
   "name": "superagent-harness",
   "displayName": "Super-Agent Research Harness",
   "description": "DeepSeek-inspired Super-Agent Harness for Physical AI, Spatial Intelligence, and Multimodal LLM research: Router-Worker decoupling, Ticket & Mandate admission, Inline/Spill + Chain-of-Recall memory, Watchdog/Verifier closed-loop orchestration, and Fast-Path monitoring.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "Grady10086",
   "repository": "https://github.com/Grady10086/superagent-harness",
   "suggestedPrompts": [

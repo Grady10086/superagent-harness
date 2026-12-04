@@ -84,11 +84,13 @@ python3 ~/.gemini/config/plugins/superagent-harness/skills/superagent-harness/sc
   --output /scratch/<user>/eval_pool/pilot.sbatch --account <slurm_account> \
   --pool-dir /scratch/<user>/eval_pool --workdir /scratch/<user>/project \
   --hpc-pool-script /scratch/<user>/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py \
-  --gpus 2 --gpus-per-slot 1 --hours 12 --idle-timeout-sec 600 --auto-chain
+  --gpus 2 --gpus-per-slot 1 --hours 12 --keep-alive --auto-chain
 
 # 2. Push evaluation tasks anytime from login node (zero new sbatch queue wait!)
 python3 .../hpc_pool.py enqueue --pool-dir /scratch/<user>/eval_pool --task-id exp01_s0 --priority 10 -- python3 eval.py --shard 0
 python3 .../hpc_pool.py status --pool-dir /scratch/<user>/eval_pool
+# Stop workers gracefully when your evaluation campaign is completely done:
+python3 .../hpc_pool.py drain --pool-dir /scratch/<user>/eval_pool
 ```
 
 ## Quality-Driven Self-Evolution (`evolve_wf.py`)

@@ -402,6 +402,37 @@ class StateStoreTests(unittest.TestCase):
             subprocess.run(["bash", "-n", str(sbatch_file)], check=True)
             self.assertIn("#SBATCH --signal=B:USR1@300", sbatch_file.read_text(encoding="utf-8"))
 
+            # Verify --keep-alive (idle_timeout_sec=0) stays alive on empty queue until DRAIN sentinel is set
+            keep_sbatch = Path(tmp) / "pilot_keep.sbatch"
+            hpc_pool.render_pilot_sbatch(
+                output_path=keep_sbatch,
+                account="torch_pr_50_test",
+                pool_dir="/scratch/user/eval_pool",
+                workdir="/scratch/user/proj",
+                hpc_pool_script="/scratch/user/superagent-harness/skills/superagent-harness/scripts/hpc_pool.py",
+                keep_alive=True,
+                auto_chain=True,
+            )
+            self.assertIn("--idle-timeout-sec 0", keep_sbatch.read_text(encoding="utf-8"))
+
+            pool_ka = Path(tmp) / "pool_ka"
+            hpc_pool.init_pool(pool_ka)
+            import threading
+
+            def _trigger_drain() -> None:
+                import time as _t
+                _t.sleep(0.15)
+                hpc_pool.set_drain_flag(pool_ka, True)
+
+            t = threading.Thread(target=_trigger_drain, daemon=True)
+            t.start()
+            res_ka = hpc_pool.run_worker_pool(pool_ka, idle_timeout_sec=0.0, poll_interval_sec=0.05)
+            t.join(timeout=2.0)
+            self.assertEqual(res_ka["stats"]["completed"], 0)
+            self.assertTrue(hpc_pool.pool_status(pool_ka)["draining"])
+            hpc_pool.set_drain_flag(pool_ka, False)
+            self.assertFalse(hpc_pool.pool_status(pool_ka)["draining"])
+
 
 if __name__ == "__main__":
     unittest.main()
