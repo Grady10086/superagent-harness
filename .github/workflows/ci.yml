@@ -33,4 +33,6 @@ jobs:
               print("Valid JSON:", p)
           '
       - name: Run unit tests
-        run: python3 skills/superagent-harness/scripts/test_harness.py -v
+        run: |
+          python3 skills/superagent-harness/scripts/test_harness.py -v
+          python3 skills/experiment-tracker/scripts/test_experiment_tracker.py -v

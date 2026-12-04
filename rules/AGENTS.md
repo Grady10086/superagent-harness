@@ -17,3 +17,8 @@ When operating with the `superagent-harness` plugin enabled:
 3. **Scale-Out-Then-Scale-In Law (Divide-and-Conquer + Online Distillation)**:
    - **Scale-Out**: Explore heterogeneous sub-problems via strictly isolated Ticket Mandates (`spill/` raw logs stay out of peer contexts).
    - **Scale-In**: Merge findings only through prefix-aligned, high-SNR **Canonical Distillates** that quarantine unverified/failed branches so context soup never pollutes synthesis.
+
+## 3. Super-Agent Harness Execution & Telemetry Discipline
+1. **Router-Worker & Mandate Discipline**: Decompose multi-step AI research into bounded **Tickets & Mandates** via `superagent-harness`; in `observe` mode, prohibit file edits outside `.superagent/runs/`.
+2. **Inline / Spill Context Hygiene**: Spill large diffs, logs, and notes to `.superagent/runs/<run_id>/spill/`, passing only concise Inline Briefs + `recall_id` pointers downstream.
+3. **Unified Experiment Telemetry**: Track and classify all SFT, RL, and Eval runs via the `experiment-tracker` skill (`project` / `job_type` in `sft|rl|eval|data` / `group` / `tags`), updating `~/.superagent/experiments/index.html` and syncing to **CoreWeave Forge** (`https://forge.coreweave.com/`) cleanly without failing air-gapped compute runs.
